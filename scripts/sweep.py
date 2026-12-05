@@ -408,6 +408,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--extra-board", action="append", default=[], help="add a board for this run (used by test T5)")
+    ap.add_argument("--no-serp", action="store_true", help="skip SerpApi this run (its 250/month free quota allows about one run a day)")
     a = ap.parse_args()
     load_dotenv()
     cfg = yaml.safe_load((ROOT / "config" / "sources.yaml").read_text())
@@ -420,7 +421,8 @@ def main() -> int:
     jobs, counts = [], {}
     sources = [(b, lambda b=b: ats(b)) for b in cfg["ats_boards"] + a.extra_board]
     sources += [(n, globals()[n]) for n in cfg["remote_boards"]]
-    sources += [("serpapi", lambda: serpapi(cfg["serpapi"], fail))]
+    if not a.no_serp:
+        sources += [("serpapi", lambda: serpapi(cfg["serpapi"], fail))]
     for name, fn in sources:
         try:
             got = fn()

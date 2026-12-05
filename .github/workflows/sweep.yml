@@ -1,0 +1,63 @@
+name: sweep
+
+# S4 sweep at 07:00, 11:00, 15:00, 19:00 IST. SerpApi runs only at 07:00 (its free quota is 250 a month).
+on:
+  schedule:
+    - cron: "30 1 * * *"    # 07:00 IST
+    - cron: "30 5 * * *"    # 11:00 IST
+    - cron: "30 9 * * *"    # 15:00 IST
+    - cron: "30 13 * * *"   # 19:00 IST
+  workflow_dispatch:
+    inputs:
+      no_serp:
+        description: "Skip SerpApi this run"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+      PROFILE_CARDS_B64: ${{ secrets.PROFILE_CARDS_B64 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/cache@v4
+        with:
+          path: applybot/data/models
+          key: fastembed-bge-small-v1
+      - name: Install
+        working-directory: applybot
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyyaml
+      - name: Profile cards and index
+        working-directory: applybot
+        run: |
+          mkdir -p profile data
+          echo "$PROFILE_CARDS_B64" | base64 -d > profile/cards.md
+          python scripts/profile_bank.py build
+      - name: Sweep
+        working-directory: applybot
+        run: |
+          EXTRA=""
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            H=$(TZ=Asia/Kolkata date +%H)
+            [ "$H" != "07" ] && EXTRA="--no-serp"
+          fi
+          if [ "${{ inputs.no_serp }}" = "true" ]; then EXTRA="--no-serp"; fi
+          python scripts/sweep.py $EXTRA
