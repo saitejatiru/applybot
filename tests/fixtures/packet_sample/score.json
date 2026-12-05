@@ -1,0 +1,16 @@
+{
+  "parts": {
+    "fit": {"points": 24, "reason": "Onboarding and activation work matches the role's main ask."},
+    "problem_found": {"points": 15, "reason": "Setup steps and review complaints are dated and public."},
+    "your_edge": {"points": 11, "reason": "Past onboarding redesign maps to the first-order problem."},
+    "reachable": {"points": 12, "reason": "Founder email is published; team is about 40 people."},
+    "timing": {"points": 6, "reason": "Posted 9 days ago; no recent funding news."}
+  },
+  "fit_percent": 72,
+  "top_reasons": [
+    "Clear, dated onboarding gap in public reviews.",
+    "Role is centred on activation, the strongest match.",
+    "Founder is reachable by a published email."
+  ],
+  "needs_attention": ["Confirm the 9-step count on the live help page before sending."]
+}

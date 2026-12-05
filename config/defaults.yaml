@@ -1,0 +1,46 @@
+# Seed values. Notion Control overrides these at run time.
+pipeline:
+  paused: false
+  mode: live            # live | dry
+stage:
+  paused: []
+target:
+  roles: [associate product manager, apm, product associate, ai product manager, product analyst]
+  geos: [Hyderabad, India-remote, Worldwide, US-remote-India-OK]
+  block_keywords: [senior, staff, principal, lead, "5+ years"]
+  block_companies: []
+  max_posting_age_days: 21
+pay:
+  floor_inr_lpa: 12
+  unknown_policy: neutral   # unknown pay is never auto-dropped
+tiers:
+  thresholds: {A: 80, B: 65, C: 50}
+volume:
+  weekly: {A: 1, B: 3, C: 10}
+cooldown:
+  days: 60
+contacts:
+  max_per_company: 2
+health:
+  stuck_hours: 24
+alerts:
+  quiet_hours_ist: "23:00-07:30"
+cost:
+  allow_paid: false
+sources:
+  ats_boards: []   # format: greenhouse:slug, ashby:slug, lever:slug
+packets:
+  daily_ideas: 3
+  deep_ideas: 10
+  deep_per_week: 2
+outreach:
+  email_cap_per_day: 15          # follow-ups included (5 Dec)
+  email_max_words: 120
+  linkedin_note_max_chars: 300
+  attach_deck_pdf: true
+  signature:
+    name: Sathwik Nandala
+    portfolio: https://www.notion.so/Hi-I-m-Nandala-Sathwik-2ee9d87ddcea808fb90be4a36b2c43ca
+    linkedin: https://www.linkedin.com/in/sathwik-nandala/
+profile_policy:
+  nxtwave: resume_numbers_only   # 5 Dec: numbers printed in the resume only

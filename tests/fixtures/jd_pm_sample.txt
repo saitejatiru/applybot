@@ -1,0 +1,22 @@
+Associate Product Manager, Growth
+Paylane (fictional) · Bengaluru or remote in India · Full time
+
+About Paylane
+Paylane is a fictional UPI payments and savings app used by small shop owners across India. We are a 60-person team backed by seed investors.
+
+What you will do
+- Own the signup and first-transaction funnel: find where new merchants drop off and fix it.
+- Write clear PRDs, plan sprints with engineering and design, and ship every two weeks.
+- Design and read A/B tests; define activation and retention metrics with SQL and Mixpanel.
+- Talk to merchants every week and turn what you hear into a prioritised roadmap.
+- Work with our support team on an LLM-based help assistant: decide what it answers, how it hands off to people, and how we measure resolution quality.
+
+What we look for
+- 1–3 years in product management, growth or a product analyst role at a consumer or fintech app.
+- Comfort with SQL and product analytics; Python is a plus.
+- Evidence that you have moved a funnel metric and can explain how.
+- Clear writing and calm stakeholder management.
+
+Nice to have
+- Experience shipping AI or chatbot features.
+- Exposure to payments or lending.

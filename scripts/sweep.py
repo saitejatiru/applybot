@@ -1,0 +1,544 @@
+"""S4 sweep: job sources -> rules -> semantic fit -> Groq screen -> reply chance -> Notion shortlist.
+
+Run (from applybot/):  .venv/bin/python scripts/sweep.py [--dry] [--extra-board lever:bad-slug]
+--dry writes nothing to Notion and skips Groq. A failed source or item goes to Needs attention
+and the run continues. Never prints keys or request URLs.
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import yaml  # noqa: E402
+from profile_bank import ProfileBank  # noqa: E402
+from smoke import load_dotenv  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = ROOT / "data"
+IDS = DATA / "notion_ids.json"
+SEEN = DATA / "seen.json"
+IST = timezone(timedelta(hours=5, minutes=30))
+NOW = datetime.now(timezone.utc)
+TODAY = datetime.now(IST).date().isoformat()
+UA = "Mozilla/5.0 (applybot-sweep)"
+GROQ_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
+
+TITLE_OK = re.compile(r"\b(product|apm|growth|founder'?s'? office|chief of staff office|program manager|business analyst)\b", re.I)
+TITLE_BLOCK = re.compile(
+    r"\b(senior|sr\.?|staff|principal|lead|director|head|vp|vice president|group|avp|chief|architect|dir|intern|internship|freshers?|campus|engineer|engineering|developer|"
+    r"designer|design|marketing|marketer|sales|account|counsel|recruiter|content|finance|iii|iv)\b", re.I)
+INDIA = re.compile(r"india|bangalore|bengaluru|hyderabad|mumbai|gurgaon|gurugram|delhi|noida|pune|chennai|kolkata|ahmedabad", re.I)
+OPEN_REMOTE = re.compile(r"worldwide|anywhere|india|\basia\b|apac|global", re.I)
+YEARS = re.compile(r"(\d{1,2})\s*(?:\+|-|–|to)?\s*(?:\d{1,2})?\s*\+?\s*(?:years|yrs)(?:['’]s?)?(?:\s+of)?[^.\n]{0,60}?experience", re.I)
+
+
+# ---------------------------------------------------------------- http
+
+def fetch(url: str, method="GET", headers=None, body=None, tries=3):
+    """Bytes of the response. Retries with backoff; raises RuntimeError with a short, key-free reason."""
+    last = ""
+    for i in range(tries):
+        req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, method=method)
+        req.add_header("User-Agent", UA)
+        if body is not None:
+            req.add_header("Content-Type", "application/json")
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        wait = 2 ** (i + 1)
+        try:
+            with urllib.request.urlopen(req, timeout=45) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                p = json.loads(e.read())
+                m = p.get("message") or p.get("error") or ""
+                detail = str(m.get("message", "") if isinstance(m, dict) else m)[:150]
+            except Exception:
+                pass
+            last = f"HTTP {e.code} {detail}".strip()
+            if e.code == 429:
+                wait = min(float(e.headers.get("retry-after") or 20) + 1, 90)
+            elif e.code < 500:
+                break
+        except Exception as e:
+            last = type(e).__name__
+        if i < tries - 1:
+            time.sleep(wait)
+    raise RuntimeError(last)
+
+
+def get_json(url, **kw):
+    return json.loads(fetch(url, **kw))
+
+
+def plain(s: str) -> str:
+    s = html.unescape(html.unescape(s or ""))
+    s = re.sub(r"<(br|/p|/li|/h\d)[^>]*>", "\n", s, flags=re.I)
+    return re.sub(r"[ \t]+", " ", re.sub(r"<[^>]+>", " ", s)).strip()
+
+
+def when(v):
+    if v in (None, ""):
+        return None
+    try:
+        if isinstance(v, (int, float)):
+            return datetime.fromtimestamp(v / 1000 if v > 1e11 else v, timezone.utc)
+        d = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    except (ValueError, OSError):
+        return None
+
+
+def job(source, jid, company, title, location, link, text, posted, apply_link=None, kind="ats"):
+    return {"key": f"{source}:{jid}", "source": source.split(":")[0], "company": (company or "").strip(),
+            "title": (title or "").strip(), "location": (location or "").strip(), "link": link,
+            "apply": apply_link or link, "text": plain(text), "posted": posted, "kind": kind}
+
+
+# ---------------------------------------------------------------- sources
+
+NAMES = {"razorpaysoftwareprivatelimited": "Razorpay", "100ms": "100ms", "hevodata": "Hevo Data",
+         "levelai": "Level AI", "observeai": "Observe.AI", "highradius": "HighRadius", "truefoundry": "TrueFoundry",
+         "inmobi": "InMobi", "pocketfm": "Pocket FM", "fampay": "FamPay", "signoz": "SigNoz", "cred": "CRED",
+         "sarvam": "Sarvam AI"}
+
+
+def ats(board: str):
+    kind, slug = board.split(":", 1)
+    name = NAMES.get(slug, slug.title())
+    if kind == "greenhouse":
+        d = get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true")
+        return [job(board, j["id"], name, j["title"], (j.get("location") or {}).get("name"), j["absolute_url"],
+                    j.get("content"), when(j.get("first_published") or j.get("updated_at"))) for j in d["jobs"]]
+    if kind == "lever":
+        d = get_json(f"https://api.lever.co/v0/postings/{slug}?mode=json")
+        out = []
+        for j in d:
+            text = "\n".join([j.get("descriptionPlain") or ""]
+                             + [f"{x.get('text', '')}\n{plain(x.get('content', ''))}" for x in j.get("lists", [])])
+            out.append(job(board, j["id"], name, j["text"], (j.get("categories") or {}).get("location"),
+                           j["hostedUrl"], text, when(j.get("createdAt")), j.get("applyUrl")))
+        return out
+    if kind == "ashby":
+        d = get_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
+        return [job(board, j["id"], name, j["title"], j.get("location"), j["jobUrl"],
+                    j.get("descriptionPlain") or j.get("descriptionHtml"), when(j.get("publishedAt")),
+                    j.get("applyUrl")) for j in d["jobs"]]
+    raise RuntimeError(f"unknown board type {kind}")
+
+
+def remotive():
+    d = get_json("https://remotive.com/api/remote-jobs?category=product")
+    return [job("remotive", j["id"], j["company_name"], j["title"], j.get("candidate_required_location"), j["url"],
+                j.get("description"), when(j.get("publication_date")), kind="search")
+            for j in d["jobs"] if OPEN_REMOTE.search(j.get("candidate_required_location") or "")]
+
+
+def remoteok():
+    d = get_json("https://remoteok.com/api")
+    return [job("remoteok", j["id"], j.get("company"), j.get("position"), j.get("location"), j.get("url"),
+                j.get("description"), when(j.get("date")), j.get("apply_url"), kind="search")
+            for j in d if j.get("position") and OPEN_REMOTE.search(j.get("location") or "")]
+
+
+def himalayas():
+    out = []
+    for page in range(15):
+        d = get_json(f"https://himalayas.app/jobs/api?limit=20&offset={page * 20}")
+        for j in d.get("jobs", []):
+            places = [p if isinstance(p, str) else p.get("name", "") for p in j.get("locationRestrictions") or []]
+            if places and not any(OPEN_REMOTE.search(p) for p in places):
+                continue
+            out.append(job("himalayas", j.get("guid"), j.get("companyName"), j.get("title"),
+                           ", ".join(places) or "Remote, worldwide", j.get("guid") or j.get("applicationLink"),
+                           j.get("description"), when(j.get("pubDate")), j.get("applicationLink"), kind="search"))
+    return out
+
+
+def jobicy():
+    d = get_json("https://jobicy.com/api/v2/remote-jobs?count=50&tag=product")
+    return [job("jobicy", j["id"], j.get("companyName"), j.get("jobTitle"), j.get("jobGeo"), j.get("url"),
+                j.get("jobDescription"), when(j.get("pubDate")), kind="search")
+            for j in d.get("jobs", []) if OPEN_REMOTE.search(j.get("jobGeo") or "")]
+
+
+def serpapi(cfg: dict, fail):
+    """Google Jobs India. Raw results are cached per day, so a re-run spends no searches."""
+    cache = DATA / "serp_cache" / f"{TODAY}.json"
+    raw = json.loads(cache.read_text()) if cache.exists() else {}
+    for q, loc in cfg["queries"][: cfg["max_searches_per_day"]]:
+        k = f"{q}|{loc}"
+        if k in raw:
+            continue
+        key = os.environ.get("SERPAPI_API_KEY")
+        if not key:
+            raise RuntimeError("SERPAPI_API_KEY is empty")
+        params = {"engine": "google_jobs", "q": q, "location": loc, "gl": "in", "hl": "en", "api_key": key}
+        try:
+            raw[k] = get_json("https://serpapi.com/search.json?" + urllib.parse.urlencode(params),
+                              tries=2).get("jobs_results", [])
+        except RuntimeError as e:
+            fail(f"serpapi: {q} / {loc}", "serpapi", str(e))
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps(raw))
+    out = []
+    for results in raw.values():
+        for j in results:
+            ext = [(j.get("detected_extensions") or {}).get("posted_at", "")] + (j.get("extensions") or [])
+            m = next(filter(None, (re.match(r"(\d+)\+?\s+(hour|day|week|month)s? ago", str(x)) for x in ext)), None)
+            posted = None
+            if m:
+                days = int(m[1]) * {"hour": 0, "day": 1, "week": 7, "month": 30}[m[2]]
+                posted = NOW - timedelta(days=days)
+            opts = [o for o in j.get("apply_options") or [] if o.get("link")]
+            link = opts[0]["link"] if opts else j.get("share_link")
+            if not link:
+                continue
+            ident = f"{j.get('company_name')}|{j.get('title')}|{j.get('location')}".lower()
+            out.append(job("serpapi", re.sub(r"[^a-z0-9]+", "-", ident)[:150], j.get("company_name"), j.get("title"),
+                           j.get("location"), link, j.get("description"), posted, kind="search"))
+    return out
+
+
+# ---------------------------------------------------------------- rules
+
+def norm(company: str, title: str) -> str:
+    c = re.sub(r"\b(pvt|private|limited|ltd|inc|technologies|software|llp)\b", "", company.lower())
+    return re.sub(r"[^a-z0-9]", "", c) + "|" + re.sub(r"[^a-z0-9]", "", title.lower())
+
+
+def passes(j: dict, cfg: dict) -> str | None:
+    """None when the job passes, otherwise the rule that dropped it."""
+    if not (j["company"] and j["title"] and j["link"]):
+        return "incomplete"
+    if not TITLE_OK.search(j["title"]) or TITLE_BLOCK.search(j["title"]):
+        return "title"
+    if j["kind"] == "ats" or j["source"] == "serpapi":
+        if not (INDIA.search(j["location"]) or re.search(r"remote|anywhere", j["location"], re.I)):
+            return "geo"
+        if re.search(r"remote", j["location"], re.I) and re.search(r"\b(us|usa|united states|europe|uk)\b", j["location"], re.I) \
+                and not INDIA.search(j["location"]):
+            return "geo"
+    if j["posted"] and (NOW - j["posted"]).days > cfg["max_age_days"]["ats" if j["kind"] == "ats" else "search"]:
+        return "old"
+    years = [int(m[1]) for m in YEARS.finditer(j["text"])]
+    if years and min(years) >= 4:
+        return "experience"
+    if len(j["text"].split()) < 40:
+        return "no description"
+    return None
+
+
+# ---------------------------------------------------------------- research + screen
+
+def headlines(company: str) -> list[str]:
+    """Dated public headlines (Google News RSS) from the last 180 days that name the company."""
+    q = urllib.parse.urlencode({"q": f'"{company}" (funding OR launches OR raises) when:180d',
+                                "hl": "en-IN", "gl": "IN", "ceid": "IN:en"})
+    root = ET.fromstring(fetch("https://news.google.com/rss/search?" + q, tries=2))
+    found = []
+    for item in root.iter("item"):
+        t = item.findtext("title") or ""
+        if company.split()[0].lower() not in t.lower():
+            continue
+        d = parsedate_to_datetime(item.findtext("pubDate"))
+        if (NOW - d).days <= 180:
+            found.append((d, f"{d.date().isoformat()}: {t}", item.findtext("link") or ""))
+    return [(t, link) for _, t, link in sorted(found, reverse=True)[:4]]
+
+
+SCREEN = """You screen one job for one candidate. Candidate: about 3 years as APM / product-led growth (WhatsApp AI bots,
+lead funnels, PRDs, SQL, analytics), based in Hyderabad, targets APM, product associate, AI PM, product analyst, 0-3 years.
+Use only the job text, the headlines and the candidate cards given. Never invent facts about the company.
+Return JSON only:
+{"suitable": bool,  // false ONLY if the minimum asked is 4+ years, or it is not a product/growth/analyst/founder's-office
+                    // role, or it excludes India-based people. "3+ years" and "3-6 years" ARE suitable. When unsure, true.
+ "must_have": 0-12,  // how many of the job's must-have skills the cards show, scaled to 12
+ "problem": "one sentence: a likely product gap worth pitching, phrased as a hypothesis",
+ "problem_strength": 0-12,  // 8+ only if a dated headline or a specific line of the job text supports it
+ "edge": 0-15,  // overlap between that problem and the candidate's past projects
+ "reachable": 0-15,  // 12+ small startup (<200) with identifiable founders; 7 mid-size; 3 large company or recruiter/agency listing
+ "recent_funding_or_launch": bool,  // true only if a headline given shows it for THIS company
+ "reasons": ["3 short reasons, max 18 words each, why a reply is more or less likely; include the biggest risk"]}"""
+
+
+def screen(j: dict, cards: list[str], news: list[str]) -> dict:
+    user = (f"JOB: {j['title']} at {j['company']} ({j['location']})\n{j['text'][:4500]}\n\n"
+            f"HEADLINES: {json.dumps(news) if news else 'none found'}\n\nCANDIDATE CARDS:\n" + "\n".join(cards))
+    body = {"messages": [{"role": "system", "content": SCREEN}, {"role": "user", "content": user}],
+            "response_format": {"type": "json_object"}, "temperature": 0.2, "max_completion_tokens": 2000,
+            "reasoning_effort": "low"}
+    err = "no model"
+    for model in GROQ_MODELS:
+        try:
+            r = get_json("https://api.groq.com/openai/v1/chat/completions", method="POST",
+                         headers={"Authorization": f"Bearer {os.environ.get('GROQ_API_KEY', '')}"},
+                         body={**body, "model": model}, tries=4)
+            out = json.loads(r["choices"][0]["message"]["content"])
+            if not isinstance(out.get("reasons"), list) or len(out["reasons"]) < 3:
+                raise ValueError("fewer than 3 reasons")
+            return out
+        except (RuntimeError, ValueError, KeyError) as e:
+            err = f"{model}: {e}"
+    raise RuntimeError(err)
+
+
+def reply_chance(j: dict, s: dict) -> dict:
+    def n(v, mx):
+        try:
+            return max(0, min(mx, int(v)))
+        except (TypeError, ValueError):
+            return 0
+    age = (NOW - j["posted"]).days if j["posted"] else None
+    timing = 3 if age is None else 7 if age <= 7 else 4 if age <= 21 else 1
+    if s.get("recent_funding_or_launch") and j["news"]:
+        timing += 3
+    parts = {"fit": round(j["fit"] * 0.18) + n(s.get("must_have"), 12),
+             "problem": n(s.get("problem_strength"), 12),  # capped at 12 of 20 until researched in the packet
+             "edge": n(s.get("edge"), 15), "reachable": n(s.get("reachable"), 15), "timing": timing}
+    total = sum(parts.values())  # packet quality (10) is added when the packet is built
+    return {"parts": parts, "total": total, "band": "High" if total >= 70 else "Medium" if total >= 50 else "Low"}
+
+
+# ---------------------------------------------------------------- notion
+
+def notion(method, path, body=None):
+    headers = {"Authorization": f"Bearer {os.environ['NOTION_TOKEN']}", "Notion-Version": "2022-06-28"}
+    time.sleep(0.34)
+    return get_json(f"https://api.notion.com/v1/{path}", method=method, headers=headers, body=body)
+
+
+def rt(s):
+    return {"rich_text": [{"text": {"content": str(s)[:1900]}}]}
+
+
+def sel(*names):
+    return {"select": {"options": [{"name": n} for n in names]}}
+
+
+SCHEMAS = {
+    "shortlist": ("ApplyBot Shortlist", {
+        "Name": {"title": {}}, "Build": {"checkbox": {}}, "Reply chance": {"number": {}},
+        "Band": sel("High", "Medium", "Low"), "Company": {"rich_text": {}}, "Location": {"rich_text": {}},
+        "Reasons": {"rich_text": {}}, "Link": {"url": {}}, "Apply": {"url": {}}, "Fit %": {"number": {}},
+        "Posted": {"date": {}}, "Added": {"date": {}}, "Source": {"rich_text": {}}, "Dedup key": {"rich_text": {}}}),
+    "attention": ("ApplyBot Needs attention", {
+        "Name": {"title": {}}, "Source": {"rich_text": {}}, "Error": {"rich_text": {}}, "When": {"date": {}},
+        "Done": {"checkbox": {}}}),
+    "runs": ("ApplyBot Runs", {
+        "Name": {"title": {}}, "Ref": {"rich_text": {}}, "Count": {"number": {}}, "When": {"date": {}}}),
+}
+
+
+def ensure_dbs() -> dict:
+    ids = json.loads(IDS.read_text()) if IDS.exists() else {}
+    page_id = None
+    for k, (name, props) in SCHEMAS.items():
+        if k in ids:
+            continue
+        if page_id is None:
+            page_id = notion("GET", f"databases/{ids['tracker']}")["parent"]["page_id"]
+        ids[k] = notion("POST", "databases", {"parent": {"type": "page_id", "page_id": page_id},
+                                              "title": [{"type": "text", "text": {"content": name}}],
+                                              "properties": props})["id"]
+        IDS.write_text(json.dumps(ids, indent=2))
+    return ids
+
+
+def rows(db):
+    out, cursor = [], None
+    while True:
+        d = notion("POST", f"databases/{db}/query", {"page_size": 100, **({"start_cursor": cursor} if cursor else {})})
+        out += d["results"]
+        if not d.get("has_more"):
+            return out
+        cursor = d["next_cursor"]
+
+
+def text_of(row, prop):
+    p = row["properties"].get(prop, {})
+    return "".join(t.get("plain_text", "") for t in p.get(p.get("type"), []) or [])
+
+
+def add_card(db, j):
+    s, rc = j["screen"], j["rc"]
+    reasons = [str(r) for r in s["reasons"][:3]]
+    parts = rc["parts"]
+    split = (f"Fit {parts['fit']}/30 · Problem {parts['problem']}/20 · Edge {parts['edge']}/15 · "
+             f"Reachable {parts['reachable']}/15 · Timing {parts['timing']}/10 · Packet: not built yet")
+    props = {"Name": {"title": [{"text": {"content": f"{j['company']} · {j['title']}"[:200]}}]},
+             "Reply chance": {"number": rc["total"]}, "Band": {"select": {"name": rc["band"]}},
+             "Company": rt(j["company"]), "Location": rt(j["location"]),
+             "Reasons": rt("\n".join(f"{i}. {r}" for i, r in enumerate(reasons, 1))),
+             "Link": {"url": j["link"]}, "Apply": {"url": j["apply"]}, "Fit %": {"number": j["fit"]},
+             "Added": {"date": {"start": TODAY}}, "Source": rt(j["source"]), "Dedup key": rt(j["key"])}
+    if j["posted"]:
+        props["Posted"] = {"date": {"start": j["posted"].date().isoformat()}}
+
+    def para(t, link=None, kind="paragraph"):
+        return {"object": "block", "type": kind, kind: {"rich_text": [
+            {"type": "text", "text": {"content": t[:1900], **({"link": {"url": link}} if link else {})}}]}}
+    blocks = [para(f"Reply chance {rc['total']}/100 ({rc['band']}). {split}")]
+    blocks += [para(r, kind="numbered_list_item") for r in reasons]
+    blocks += [para(f"Idea to check (hypothesis): {s.get('problem', '')}"), para("Job posting", j["link"]),
+               para("Apply", j["apply"])]
+    blocks += [para(t, link if len(link) <= 2000 else None, "bulleted_list_item") for t, link in j["news_links"]]
+    blocks += [para("Job text", kind="heading_3")]
+    blocks += [para(j["text"][i:i + 1900]) for i in range(0, min(len(j["text"]), 7600), 1900)]
+    return notion("POST", "pages", {"parent": {"database_id": db}, "properties": props, "children": blocks})["id"]
+
+
+# ---------------------------------------------------------------- run
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--extra-board", action="append", default=[], help="add a board for this run (used by test T5)")
+    a = ap.parse_args()
+    load_dotenv()
+    cfg = yaml.safe_load((ROOT / "config" / "sources.yaml").read_text())
+    failures: list[tuple[str, str, str]] = []
+
+    def fail(name, source, error):
+        print(f"  NEEDS ATTENTION {name}: {error}")
+        failures.append((name, source, error))
+
+    jobs, counts = [], {}
+    sources = [(b, lambda b=b: ats(b)) for b in cfg["ats_boards"] + a.extra_board]
+    sources += [(n, globals()[n]) for n in cfg["remote_boards"]]
+    sources += [("serpapi", lambda: serpapi(cfg["serpapi"], fail))]
+    for name, fn in sources:
+        try:
+            got = fn()
+            counts[name] = len(got)
+            jobs += got
+        except Exception as e:
+            fail(f"Source failed: {name}", name, f"{type(e).__name__}: {e}")
+    print("fetched:", counts)
+
+    dropped, kept, taken = {}, [], set()
+    for j in jobs:
+        why = passes(j, cfg)
+        n = norm(j["company"], j["title"])
+        if why is None and n in taken:
+            why = "same job twice"
+        if why:
+            dropped[why] = dropped.get(why, 0) + 1
+        else:
+            taken.add(n)
+            kept.append(j)
+    print(f"{len(jobs)} fetched, {len(kept)} pass the rules; dropped: {dropped}")
+
+    bank = ProfileBank.load()
+    if kept:
+        for j, m in zip(kept, bank.match_many([f"{j['title']}. {j['text'][:6000]}" for j in kept])):
+            j["fit"], j["top"] = m.fit_percent, [c["id"] for c in m.top[:4]]
+    by_id = {c["id"]: f"- {c['title']}: {c['body'][:350]}" for c in bank.cards}
+    pref = re.compile(r"associate|apm|analyst|ai |product manager|founder", re.I)
+    kept.sort(key=lambda j: j["fit"] + (10 if pref.search(j["title"]) else 0)
+              + (5 if j["posted"] and (NOW - j["posted"]).days <= 7 else 0), reverse=True)
+
+    if a.dry:
+        for j in kept[:40]:
+            print(f"  {j['fit']:>3}  {j['company']} · {j['title']} · {j['location']} [{j['source']}]")
+        return 0
+
+    ids = ensure_dbs()
+    existing = rows(ids["shortlist"])
+    have_keys = {text_of(r, "Dedup key") for r in existing}
+    have_names, per_company = set(), {}
+    for r in existing:
+        company, _, title = text_of(r, "Name").partition(" · ")
+        have_names.add(norm(company, title))
+        per_company[company.lower()] = per_company.get(company.lower(), 0) + 1
+    todays = sum(1 for r in existing if ((r["properties"].get("Added") or {}).get("date") or {}).get("start") == TODAY)
+    room = max(0, cfg["shortlist_size"] - todays)
+    seen = json.loads(SEEN.read_text()) if SEEN.exists() else {}
+    fresh = [j for j in kept if j["key"] not in have_keys and norm(j["company"], j["title"]) not in have_names
+             and j["key"] not in seen]
+    print(f"{len(existing)} already on the shortlist ({todays} added today); room for {room}; {len(fresh)} new candidates")
+
+    # screen a few more than needed, then rank
+    screened, news_cache, errors_in_row = [], {}, 0
+    for j in fresh:
+        c = j["company"].lower()
+        if not room or len(screened) >= room + 8 or errors_in_row >= 3:
+            break
+        if per_company.get(c, 0) >= cfg["max_per_company"]:
+            continue
+        if c not in news_cache:
+            try:
+                news_cache[c] = headlines(j["company"])
+            except Exception as e:
+                news_cache[c] = []
+                print(f"  news lookup failed for one company: {type(e).__name__}")
+        j["news_links"] = news_cache[c]
+        j["news"] = [t for t, _ in news_cache[c]]
+        try:
+            j["screen"] = screen(j, [by_id[i] for i in j["top"]], j["news"])
+            errors_in_row = 0
+        except RuntimeError as e:
+            errors_in_row += 1
+            fail(f"Screen failed: {j['company']} · {j['title']}", "groq", f"{e} | {j['link']}")
+            continue
+        if not j["screen"].get("suitable"):
+            seen[j["key"]] = TODAY
+            continue
+        j["rc"] = reply_chance(j, j["screen"])
+        per_company[c] = per_company.get(c, 0) + 1
+        screened.append(j)
+        print(f"  screened {len(screened)}: {j['rc']['total']} {j['company']} · {j['title']}", flush=True)
+    SEEN.write_text(json.dumps(seen, indent=1))
+
+    picks = sorted(screened, key=lambda j: j["rc"]["total"], reverse=True)[:room]
+    events = [("sweep_finished", "sweep", len(jobs))]
+    added = 0
+    # lowest first, so Notion's newest-first default shows the best on top
+    for j in reversed(picks):
+        try:
+            events.append(("job_matched", add_card(ids["shortlist"], j), 1))
+            added += 1
+        except RuntimeError as e:
+            fail(f"Notion save failed: {j['company']} · {j['title']}", "notion", f"{e} | {j['link']}")
+    if added:
+        events.append(("shortlist_ready", "shortlist", added))
+
+    stamp = datetime.now(IST).isoformat(timespec="seconds")
+    if failures:
+        open_names = {text_of(r, "Name") for r in rows(ids["attention"]) if not r["properties"]["Done"]["checkbox"]}
+        for name, source, error in failures:
+            if name[:200] in open_names:
+                continue
+            notion("POST", "pages", {"parent": {"database_id": ids["attention"]}, "properties": {
+                "Name": {"title": [{"text": {"content": name[:200]}}]}, "Source": rt(source), "Error": rt(error),
+                "When": {"date": {"start": stamp}}}})
+            events.append(("needs_attention_added", source, 1))
+    with (DATA / "runs.jsonl").open("a") as f:
+        for event, ref, count in events:
+            f.write(json.dumps({"ts": stamp, "event": event, "ref": ref, "count": count}) + "\n")
+    for event, ref, count in events:
+        if event == "job_matched":
+            continue  # kept in runs.jsonl only, to keep the Runs table short
+        notion("POST", "pages", {"parent": {"database_id": ids["runs"]}, "properties": {
+            "Name": {"title": [{"text": {"content": event}}]}, "Ref": rt(ref), "Count": {"number": count},
+            "When": {"date": {"start": stamp}}}})
+    print(f"DONE: {added} cards added, {len(failures)} items need attention")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

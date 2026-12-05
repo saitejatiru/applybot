@@ -1,0 +1,7 @@
+{
+  "passed": true,
+  "first_glance_clarity": 4,
+  "issues": [
+    {"severity": "suggest", "where": "outreach.json email_b.body", "problem": "The second paragraph is one long sentence.", "fix": "Split it after 'prices'."}
+  ]
+}

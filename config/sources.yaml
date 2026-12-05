@@ -1,0 +1,38 @@
+# Job sources for scripts/sweep.py. ATS slugs were probed live on 5 Dec 2026.
+ats_boards:
+  - greenhouse:razorpaysoftwareprivatelimited
+  - greenhouse:groww
+  - greenhouse:inmobi
+  - greenhouse:glance
+  - greenhouse:observeai
+  - greenhouse:truefoundry
+  - greenhouse:highradius
+  - lever:meesho
+  - lever:cred
+  - lever:zeta
+  - lever:hevodata
+  - lever:100ms
+  - lever:mindtickle
+  - lever:fampay
+  - lever:levelai
+  - lever:pocketfm
+  - ashby:sarvam
+  - ashby:bolna
+  - ashby:composio
+  - ashby:signoz
+  - ashby:atlan
+  - ashby:triomics
+remote_boards: [remotive, remoteok, himalayas, jobicy]
+serpapi:
+  max_searches_per_day: 6
+  queries:
+    - ["associate product manager", "Hyderabad, Telangana, India"]
+    - ["associate product manager", "Bengaluru, Karnataka, India"]
+    - ["AI product manager", "India"]
+    - ["product analyst", "Hyderabad, Telangana, India"]
+    - ["founder's office product", "India"]
+    - ["associate product manager remote", "India"]
+# Posting age cap. A listing still open on a company board is kept longer; the timing score drops instead.
+max_age_days: {search: 21, ats: 45}
+shortlist_size: 20
+max_per_company: 2

@@ -1,0 +1,49 @@
+{
+  "company": "Kettlewick",
+  "role": "Associate Product Manager",
+  "date": "2026-12-05",
+  "slides": {
+    "cover": {
+      "title": "Faster first orders for new Kettlewick kitchens",
+      "subtitle": "A small onboarding idea for the Associate Product Manager role – sketched, not built"
+    },
+    "noticed": {
+      "title": "New kitchens wait days for their first order",
+      "bullets": [
+        "Kettlewick’s help centre lists 9 setup steps before a kitchen can go live.",
+        "Three of the last 20 app reviews say menu upload took “a whole evening” (Oct–Nov 2026).",
+        "Plans start at ₹999 a month, so a slow first week costs a new kitchen real money."
+      ],
+      "sources": [
+        {"label": "Kettlewick help centre: going live", "url": "https://example.com/help/go-live", "date": "undated, read 2026-12-05"},
+        {"label": "App store reviews, Oct–Nov 2026", "url": "https://example.com/reviews", "date": "2026-11-28"}
+      ]
+    },
+    "why_it_matters": {
+      "title": "The first week decides whether a kitchen stays",
+      "bullets": [
+        "Hypothesis: kitchens with an order in week one are far more likely to renew in month two.",
+        "Every manual setup call takes onboarding time away from larger accounts.",
+        "Menu upload → first order is the one step every new kitchen has to pass."
+      ]
+    },
+    "idea": {
+      "title": "Photo-to-menu import with a first-order checklist",
+      "steps": [
+        "The owner photographs the printed menu; the app drafts items, prices and categories.",
+        "The owner fixes anything wrong on one review screen, then publishes.",
+        "A four-step checklist shows what is left before the first order can arrive."
+      ],
+      "not_building": ["Payments, delivery partners or any change to pricing."],
+      "to_verify": ["Median days from signup to first order, by city.", "How many kitchens drop out during menu upload."]
+    },
+    "why_me": {
+      "title": "Why I’m sending this",
+      "proof": [
+        "Redesigned a signup flow for a sample app; activation rose from 41% to 52% (fictional).",
+        "Shipped an AI support assistant that cut first-response time by 60% (fictional)."
+      ],
+      "ask": "Could we talk for 15 minutes about the APM role and whether this idea is worth testing?"
+    }
+  }
+}

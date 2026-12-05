@@ -1,0 +1,18 @@
+# ApplyBot Python dependencies. Python 3.12 venv at applybot/.venv.
+# Exact pins, each released at least two weeks before 5 Dec 2026.
+
+# S1 profile bank (pulls numpy, onnxruntime, tokenizers, huggingface-hub)
+fastembed==0.9.1
+
+# tests
+pytest==9.2.0
+
+# S2 packet renderer
+python-pptx==1.0.2
+fpdf2==2.9.0
+fonttools==4.68.0
+font-source-sans-pro==0.0.1
+PyYAML==6.0.3
+
+# S2 tests only
+pypdf==7.1.1

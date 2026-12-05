@@ -1,0 +1,16 @@
+{
+  "contacts": [
+    {"order": 1, "name": "Meera Iyer", "role": "Founder & CEO", "source_url": "https://example.com/about", "email": "meera@example.com", "email_status": "published", "linkedin_url": "https://www.linkedin.com/in/example-meera"},
+    {"order": 2, "name": "Arjun Batra", "role": "Head of Product", "source_url": "https://example.com/team", "email": null, "email_status": "none", "linkedin_url": null}
+  ],
+  "email_a": {
+    "subject": "Kettlewick: faster first orders for new kitchens (APM role)",
+    "body": "Hi Meera,\n\nWhile reading Kettlewick’s go-live guide, I counted 9 setup steps before a new kitchen can take its first order, and a few recent reviews say menu upload takes a whole evening.\n\nI sketched a photo-to-menu import with a short first-order checklist. The attached 5-slide PDF shows the flow and what I’d verify first.\n\nIn a past role I redesigned an onboarding flow that lifted activation, and I’d like to bring that to the Associate Product Manager role.\n\nWould you be open to a 15-minute call about the role next week?"
+  },
+  "email_b": {
+    "subject": "An idea for Kettlewick’s first-week onboarding",
+    "body": "Hi Arjun,\n\nNew Kettlewick kitchens go through 9 setup steps before their first order, and menu upload is the step reviewers complain about most (Oct–Nov 2026).\n\nI sketched one way to shorten it: the owner photographs the printed menu, the app drafts the items and prices, and a short checklist shows what is left before the first order. The attached 5-slide PDF has the flow and the two numbers I’d check first.\n\nWould a 15-minute call to see if it’s worth testing be useful?"
+  },
+  "linkedin_a": "Hi Meera, I read Kettlewick’s go-live guide and sketched a photo-to-menu import to get new kitchens to a first order faster. I’d like to share it and talk about the APM role.",
+  "linkedin_b": "Hi Arjun, new Kettlewick kitchens face 9 setup steps before a first order. I sketched a photo-to-menu idea with a first-order checklist – happy to share the 5-slide PDF if useful."
+}

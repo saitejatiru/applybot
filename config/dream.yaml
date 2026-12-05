@@ -1,0 +1,12 @@
+# Radar list: companies watched for funding or launch news (S7). Edit freely; one name per line.
+# A dated headline in the last 7 days creates a type-B candidate (no opening needed).
+companies:
+  - Sarvam AI
+  - Wippi
+  - Leucine
+  - Meesho
+  - Razorpay
+  - CRED
+  - Groww
+  - Bolna
+  - Triomics
