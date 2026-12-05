@@ -7,10 +7,15 @@ on:
     - cron: "30 5 * * *"    # 11:00 IST
     - cron: "30 9 * * *"    # 15:00 IST
     - cron: "30 13 * * *"   # 19:00 IST
+    - cron: "30 3 * * *"    # 09:00 IST: radar (S7) runs after the sweep
   workflow_dispatch:
     inputs:
       no_serp:
         description: "Skip SerpApi this run"
+        type: boolean
+        default: false
+      radar:
+        description: "Run the radar now"
         type: boolean
         default: false
 
@@ -51,12 +56,17 @@ jobs:
           echo "$PROFILE_CARDS_B64" | base64 -d > profile/cards.md
           echo "$NOTION_IDS_B64" | base64 -d > data/notion_ids.json
           python scripts/profile_bank.py build
-      - name: Sweep
+      - name: Sweep and radar
+        working-directory: .
         run: |
-          EXTRA=""
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            H=$(TZ=Asia/Kolkata date +%H)
-            [ "$H" != "07" ] && EXTRA="--no-serp"
+          H=$(TZ=Asia/Kolkata date +%H)
+          SCHED="${{ github.event_name == 'schedule' }}"
+          if [ "$SCHED" = "true" ] && [ "$H" = "09" ]; then
+            python scripts/radar.py
+            exit 0
           fi
+          EXTRA=""
+          if [ "$SCHED" = "true" ] && [ "$H" != "07" ]; then EXTRA="--no-serp"; fi
           if [ "${{ inputs.no_serp }}" = "true" ]; then EXTRA="--no-serp"; fi
           python scripts/sweep.py $EXTRA
+          if [ "${{ inputs.radar }}" = "true" ]; then python scripts/radar.py; fi
