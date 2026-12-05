@@ -30,6 +30,7 @@ jobs:
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
       PROFILE_CARDS_B64: ${{ secrets.PROFILE_CARDS_B64 }}
+      NOTION_IDS_B64: ${{ secrets.NOTION_IDS_B64 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -48,6 +49,7 @@ jobs:
         run: |
           mkdir -p profile data
           echo "$PROFILE_CARDS_B64" | base64 -d > profile/cards.md
+          echo "$NOTION_IDS_B64" | base64 -d > data/notion_ids.json
           python scripts/profile_bank.py build
       - name: Sweep
         run: |
