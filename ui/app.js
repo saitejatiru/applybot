@@ -133,7 +133,7 @@ function renderJobList() {
   const container = $('#job-list');
   const jobs = filteredJobs();
   if (!jobs.length) {
-    container.innerHTML = `<div class="empty-state">No jobs match the current filter.</div>`;
+    container.innerHTML = `<div class="empty-state">${state.shortlist.length ? 'No jobs match the current filter.' : 'No jobs fetched yet. Click <strong>Run Sweep</strong> above to fetch curated jobs directly into the UI.'}</div>`;
     return;
   }
   container.innerHTML = jobs
@@ -994,8 +994,7 @@ async function syncAll() {
     renderJobList();
     renderTracker();
     renderOps();
-    if (data.notion_error) toast(`Notion notice: ${data.notion_error}`, true);
-    else if (!data.notion_configured) toast('Add your NOTION_TOKEN in API Keys to load your Notion shortlist.');
+    if (data.notion_error && data.notion_configured) toast(`Notion notice (UI store active): ${data.notion_error}`, true);
     const visible = filteredJobs();
     if (!state.selectedId && visible.length) selectJob(visible[0].id);
     else if (state.selectedId) selectJob(state.selectedId);
@@ -1006,10 +1005,10 @@ async function syncAll() {
       $('#auth-overlay').classList.remove('hidden');
       return;
     }
-    toast(`Notion sync failed: ${err.message}`, true);
+    toast(`Refresh failed: ${err.message}`, true);
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Sync Notion';
+    btn.textContent = 'Refresh';
   }
 }
 
@@ -1059,43 +1058,52 @@ function _extractRunError(st) {
 }
 
 async function triggerRun(task) {
+  const btn = task === 'sweep' ? $('#btn-run-sweep') : $('#btn-run-radar');
+  const origLabel = btn ? btn.textContent : '';
+  const resetBtn = () => {
+    if (btn) { btn.disabled = false; btn.textContent = origLabel; }
+  };
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = task === 'sweep' ? 'Fetching...' : 'Checking...';
+  }
+  const finishRun = (st) => {
+    resetBtn();
+    if (st?.output) {
+      const logEl = $('#last-run-log');
+      if (logEl) { logEl.textContent = st.output; logEl.classList.remove('hidden'); }
+    }
+    const summaryLine = _extractRunError(st);
+    toast(
+      st?.exit_code === 0
+        ? (summaryLine || `${task} finished — loaded curated jobs`)
+        : `${task} failed (exit ${st?.exit_code})${summaryLine ? `: ${summaryLine}` : ''}`,
+      st?.exit_code !== 0,
+    );
+    syncAll();
+  };
   try {
     const status = await api('/api/run', { method: 'POST', body: JSON.stringify({ task }) });
     if (!updateRunBanner(status)) {
-      if (status.output) {
-        const logEl = $('#last-run-log');
-        if (logEl) { logEl.textContent = status.output; logEl.classList.remove('hidden'); }
-      }
-      const errDetail = _extractRunError(status);
-      toast(
-        status.exit_code === 0
-          ? `${task} finished — syncing Notion`
-          : `${task} failed (exit ${status.exit_code})${errDetail ? `: ${errDetail}` : ''}`,
-        status.exit_code !== 0,
-      );
-      syncAll();
+      finishRun(status);
       return;
     }
-    toast(`Started ${task} in background`);
+    toast(task === 'sweep' ? 'Fetching curated jobs into UI...' : 'Checking dream-company headlines...');
     const timer = setInterval(async () => {
-      const st = await api('/api/run/status');
-      if (!updateRunBanner(st)) {
-        clearInterval(timer);
-        if (st.output) {
-          const logEl = $('#last-run-log');
-          if (logEl) { logEl.textContent = st.output; logEl.classList.remove('hidden'); }
+      try {
+        const st = await api('/api/run/status');
+        if (!updateRunBanner(st)) {
+          clearInterval(timer);
+          finishRun(st);
         }
-        const errDetail = _extractRunError(st);
-        toast(
-          st.exit_code === 0
-            ? `${task} finished — syncing Notion`
-            : `${task} failed (exit ${st.exit_code})${errDetail ? `: ${errDetail}` : ''}`,
-          st.exit_code !== 0,
-        );
-        syncAll();
+      } catch (pollErr) {
+        clearInterval(timer);
+        resetBtn();
+        toast(`Status poll failed: ${pollErr.message}`, true);
       }
-    }, 3000);
+    }, 1500);
   } catch (err) {
+    resetBtn();
     toast(`Could not start ${task}: ${err.message}`, true);
   }
 }

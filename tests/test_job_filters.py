@@ -158,8 +158,84 @@ def test_http_filters_persistence_and_8am_cron(tmp_path, monkeypatch):
             with urllib.request.urlopen(creq) as r:
                 out = json.loads(r.read().decode())
                 assert out["ok"] is True
-                assert out["accounts"][0]["username"] == "teja"
+                assert "teja" in [a["username"] for a in out["accounts"]]
                 assert mrun.called
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_direct_ui_store_works_without_notion(tmp_path, monkeypatch):
+    import ui_store as ustore
+
+    monkeypatch.setattr(auth, "ROOT", tmp_path)
+    monkeypatch.setattr(auth, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(auth, "ACCOUNTS_DIR", tmp_path / "data" / "accounts")
+    monkeypatch.setattr(auth, "WORKSPACES_DIR", tmp_path / "data" / "workspaces")
+    monkeypatch.setattr(ui, "_refresh_env", lambda: None)
+    auth.ensure_default_accounts()
+
+    ws = auth.workspace_paths("sathwik")
+    now = datetime.now(timezone.utc)
+    j = sweep.job("ashby:sarvam", "job1", "Sarvam AI", "Associate Product Manager", "Hyderabad, India", "https://jobs.ashbyhq.com/sarvam/job1", DESC, now)
+    j["fit"] = 86
+    card = ustore.job_to_ui_card(j, resolved_website="https://www.sarvam.ai/", today="2026-12-13")
+    merged, added = ustore.merge_cards([], [card])
+    assert added == 1
+    # Merging same job twice (even via different key/URL tracking param) yields 0 duplicates
+    dup_card = ustore.job_to_ui_card({**j, "key": "weworkremotely:x", "link": "https://jobs.ashbyhq.com/sarvam/job1/?utm_source=rss"}, resolved_website="https://www.sarvam.ai/", today="2026-12-13")
+    merged2, added2 = ustore.merge_cards(merged, [dup_card])
+    assert added2 == 0
+    ustore.save_list(ws["shortlist_json"], merged2)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ui.ApplyBotUIHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    try:
+        # Sign in as sathwik (NO Notion token, NO Groq key!)
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/auth/login",
+            data=json.dumps({"username": "sathwik", "password": "123456"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        opener.open(req).read()
+
+        with opener.open(f"http://127.0.0.1:{port}/api/state") as r:
+            st = json.loads(r.read().decode())
+            assert st["notion_configured"] is False
+            assert len(st["shortlist"]) == 1
+            cid = st["shortlist"][0]["id"]
+
+        with opener.open(f"http://127.0.0.1:{port}/api/jobs/{cid}") as r:
+            det = json.loads(r.read().decode())
+            assert det["company"] == "Sarvam AI"
+            assert "product discovery" in det["job_text"].lower()
+
+        sreq = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/jobs/{cid}/stage",
+            data=json.dumps({"stage": "Finalized", "chosen_idea": "Voice Onboarding Flow"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(sreq) as r:
+            upd = json.loads(r.read().decode())
+            assert upd["stage"] == "Finalized"
+            assert upd["chosen_idea"] == "Voice Onboarding Flow"
+
+        treq = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/tracker",
+            data=json.dumps({"name": "Founder", "company": "Sarvam AI", "status": "Sent"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(treq) as r:
+            trk = json.loads(r.read().decode())
+            assert trk["company"] == "Sarvam AI"
+            assert trk["status"] == "Sent"
     finally:
         server.shutdown()
         server.server_close()

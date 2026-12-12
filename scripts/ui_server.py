@@ -31,6 +31,7 @@ import job_filters as jf  # noqa: E402
 import packet as pkt  # noqa: E402
 import pitch_builder as pb  # noqa: E402
 import sweep as s  # noqa: E402
+import ui_store as ustore  # noqa: E402
 try:
     from profile_bank import ProfileBank, build_index  # noqa: E402
 except ImportError:
@@ -129,6 +130,52 @@ def _active_profile_dir() -> Path | None:
 def _active_runs_log() -> Path:
     ws = _ws()
     return ws["runs_jsonl"] if ws else (s.DATA / "runs.jsonl")
+
+
+def _shortlist_path() -> Path:
+    ws = _ws()
+    return ws["shortlist_json"] if ws else (_WRITABLE_BASE / "shortlist.json")
+
+
+def _tracker_path() -> Path:
+    ws = _ws()
+    return ws["tracker_json"] if ws else (_WRITABLE_BASE / "tracker.json")
+
+
+def _attention_path() -> Path:
+    ws = _ws()
+    return ws["attention_json"] if ws else (_WRITABLE_BASE / "attention.json")
+
+
+def _enrich_ui_card(raw: dict) -> dict:
+    """Ensure local UI shortlist cards expose consistent computed UI flags."""
+    card = dict(raw)
+    pid = str(card.get("id") or "")
+    saved = load_saved_ideas(pid)
+    pkt_info = load_packet_info(pid)
+    reasons = card.get("reasons")
+    if isinstance(reasons, str):
+        reasons = [re.sub(r"^\d+\.\s*", "", ln).strip() for ln in reasons.splitlines() if ln.strip()]
+    elif not isinstance(reasons, list):
+        reasons = list(card.get("reasons_list") or [])
+    chosen_idea = card.get("chosen_idea") or ""
+    if not chosen_idea and saved and saved.get("selected_index"):
+        idx = saved["selected_index"]
+        match = next((i for i in saved.get("ideas", []) if i.get("index") == idx), None)
+        if match:
+            chosen_idea = match.get("feature_name") or match.get("title", "")
+    stage = card.get("stage") if card.get("stage") in STAGES else ("Shortlisted" if card.get("build") else "Inbox")
+    card["reasons"] = reasons
+    card["stage"] = stage
+    card["build"] = stage in ("Shortlisted", "Finalized")
+    card["chosen_idea"] = chosen_idea
+    card["has_ideas"] = bool(saved and saved.get("ideas"))
+    card["selected_idea_index"] = (saved or {}).get("selected_index")
+    card["has_packet"] = pkt_info is not None
+    card.setdefault("reply_chance", card.get("fit") or 50)
+    card.setdefault("band", "Medium")
+    card.setdefault("fit", 50)
+    return card
 
 
 def _get_bank() -> ProfileBank | None:
@@ -411,7 +458,20 @@ def fetch_page_blocks(page_id: str, refresh: bool = False) -> dict:
 
 
 def get_job_detail(page_id: str, refresh: bool = False) -> dict:
-    """Return full job metadata, cached Notion block content, Step 1 research/ideas, and Step 2 deck info."""
+    """Return full job metadata, cached/local job text, Step 1 research/ideas, and Step 2 deck info."""
+    local_cards = ustore.load_list(_shortlist_path())
+    local_card = next((c for c in local_cards if str(c.get("id")) == str(page_id)), None)
+    if local_card and (local_card.get("job_text") or str(page_id).startswith("ui-") or not s.get_env("NOTION_TOKEN")):
+        enriched = _enrich_ui_card(local_card)
+        return {
+            **enriched,
+            "job_text": enriched.get("job_text") or "",
+            "hypothesis": enriched.get("hypothesis") or "",
+            "reply_split": enriched.get("reply_split") or "",
+            "news_links": enriched.get("news_links") or [],
+            "ideas_doc": load_saved_ideas(page_id),
+            "packet": load_packet_info(page_id),
+        }
     page = s.notion("GET", f"pages/{page_id}")
     card = parse_shortlist_row(page)
     details = fetch_page_blocks(page_id, refresh=refresh)
@@ -606,23 +666,49 @@ def update_job_stage(
     model_choice: str | None = "auto",
     website: str | None = None,
 ) -> dict:
-    """Update a Shortlist job's Stage and Build flag in Notion, optionally running Step 1."""
+    """Update a Shortlist job's Stage and Build flag in UI store (and optionally Notion), optionally running Step 1."""
     if stage not in STAGES:
         raise ValueError(f"Invalid stage: {stage}")
-    ensure_ui_schema()
-    props: dict = {
-        "Stage": {"select": {"name": stage}},
-        "Build": {"checkbox": stage in ("Shortlisted", "Finalized")},
-    }
-    if chosen_idea is not None:
-        props["Chosen idea"] = s.rt(chosen_idea)
-    updated_page = s.notion("PATCH", f"pages/{page_id}", {"properties": props})
+    spath = _shortlist_path()
+    cards = ustore.load_list(spath)
+    updated_local = None
+    for c in cards:
+        if str(c.get("id")) == str(page_id):
+            c["stage"] = stage
+            c["build"] = stage in ("Shortlisted", "Finalized")
+            if chosen_idea is not None:
+                c["chosen_idea"] = chosen_idea
+            if website:
+                c["website"] = website
+            updated_local = c
+            break
+    if updated_local is not None:
+        ustore.save_list(spath, cards)
+
+    updated_page = None
+    if (s.get_env("NOTION_TOKEN") or updated_local is None) and not str(page_id).startswith("ui-"):
+        try:
+            ensure_ui_schema()
+            props: dict = {
+                "Stage": {"select": {"name": stage}},
+                "Build": {"checkbox": stage in ("Shortlisted", "Finalized")},
+            }
+            if chosen_idea is not None:
+                props["Chosen idea"] = s.rt(chosen_idea)
+            updated_page = s.notion("PATCH", f"pages/{page_id}", {"properties": props})
+        except Exception:
+            if updated_local is None:
+                updated_page = None
+
+    if updated_local is None and updated_page is None:
+        raise ValueError(f"Job '{page_id}' not found")
+
     existing = load_saved_ideas(page_id)
     if generate or (stage == "Shortlisted" and not (existing and existing.get("research_brief"))):
         ideas_doc = generate_ideas_for_job(page_id, regenerate=False, model_choice=model_choice, website=website)
     else:
         ideas_doc = existing
-    card = parse_shortlist_row(updated_page)
+    card = _enrich_ui_card(updated_local) if updated_local is not None else parse_shortlist_row(updated_page)
     card["ideas_doc"] = ideas_doc
     card["packet"] = load_packet_info(page_id)
     return card
@@ -636,7 +722,7 @@ def select_idea_for_job(
     custom_idea: str | None = None,
     model_choice: str | None = "auto",
 ) -> dict:
-    """Select one of the 5 Step-1 ideas, mark Finalized in Notion, and optionally run Step 2."""
+    """Select one of the 5 Step-1 ideas, mark Finalized in UI/Notion, and optionally run Step 2."""
     doc = load_saved_ideas(page_id)
     if not doc:
         raise ValueError("Run Step 1 research & 5 ideas first")
@@ -652,9 +738,23 @@ def select_idea_for_job(
     if finalize:
         card = update_job_stage(page_id, "Finalized", chosen_idea=chosen_text, generate=False)
     else:
-        ensure_ui_schema()
-        page = s.notion("PATCH", f"pages/{page_id}", {"properties": {"Chosen idea": s.rt(chosen_text)}})
-        card = parse_shortlist_row(page)
+        spath = _shortlist_path()
+        cards = ustore.load_list(spath)
+        local_card = None
+        for c in cards:
+            if str(c.get("id")) == str(page_id):
+                c["chosen_idea"] = chosen_text
+                local_card = c
+                break
+        if local_card is not None:
+            ustore.save_list(spath, cards)
+            card = _enrich_ui_card(local_card)
+        elif s.get_env("NOTION_TOKEN") and not str(page_id).startswith("ui-"):
+            ensure_ui_schema()
+            page = s.notion("PATCH", f"pages/{page_id}", {"properties": {"Chosen idea": s.rt(chosen_text)}})
+            card = parse_shortlist_row(page)
+        else:
+            raise ValueError(f"Job '{page_id}' not found")
         card["ideas_doc"] = doc
 
     if build_deck:
@@ -666,22 +766,42 @@ def select_idea_for_job(
 
 
 def get_full_state(username: str | None = None) -> dict:
-    """Fetch Notion databases (if NOTION_TOKEN is configured for this account) and local runs."""
+    """Load per-account UI shortlist/tracker/attention directly from workspace JSON, optionally merging Notion."""
     if _ws() is None:
         _refresh_env()
     has_notion = bool(s.get_env("NOTION_TOKEN"))
     notion_error = None
-    shortlist, tracker, attention, runs = [], [], [], []
+    local_cards = ustore.load_list(_shortlist_path())
+    tracker = ustore.load_list(_tracker_path())
+    attention = ustore.load_list(_attention_path())
+    runs: list[dict] = []
+
     if has_notion:
         try:
             _maybe_restore_profile_from_notion(acc_name=username)
             ids = ensure_ui_schema()
-            shortlist = [parse_shortlist_row(r) for r in s.rows(ids["shortlist"])]
-            tracker = [parse_tracker_row(r) for r in s.rows(ids["tracker"])]
-            attention = [parse_attention_row(r) for r in s.rows(ids["attention"])]
+            notion_shortlist = [parse_shortlist_row(r) for r in s.rows(ids["shortlist"])]
+            merged_cards, added_from_notion = ustore.merge_cards(local_cards, notion_shortlist)
+            if added_from_notion:
+                ustore.save_list(_shortlist_path(), merged_cards)
+            local_cards = merged_cards
+            notion_tracker = [parse_tracker_row(r) for r in s.rows(ids["tracker"])]
+            if notion_tracker and not tracker:
+                tracker = notion_tracker
+            notion_att = [parse_attention_row(r) for r in s.rows(ids["attention"])]
+            if notion_att:
+                seen_att_ids = {str(a.get("id")) for a in attention}
+                attention = attention + [a for a in notion_att if str(a.get("id")) not in seen_att_ids]
             runs = [parse_run_row(r) for r in s.rows(ids["runs"])]
         except Exception as exc:
             notion_error = str(exc)
+
+    shortlist = [_enrich_ui_card(c) for c in local_cards]
+    shortlist.sort(key=lambda c: (
+        0 if c["stage"] == "Finalized" else (1 if c["stage"] == "Shortlisted" else (2 if c["stage"] == "Inbox" else 3)),
+        -(c.get("reply_chance") or 0),
+        -(c.get("fit") or 0),
+    ))
 
     local_runs = []
     runs_file = _active_runs_log()
@@ -724,7 +844,6 @@ def get_full_state(username: str | None = None) -> dict:
 
 
 def create_tracker_entry(body: dict) -> dict:
-    ids = ensure_ui_schema()
     name = (body.get("name") or "").strip()
     company = (body.get("company") or "").strip()
     email = (body.get("email") or "").strip()
@@ -733,47 +852,117 @@ def create_tracker_entry(body: dict) -> dict:
         raise ValueError(f"Invalid status: {status}")
     if not name:
         raise ValueError("Contact or role name is required")
-    props: dict = {
-        "Name": {"title": [{"text": {"content": name[:200]}}]},
-        "Company": s.rt(company),
-        "Status": {"select": {"name": status}},
+    entry = {
+        "id": f"trk-{int(time.time() * 1000)}",
+        "name": name[:200],
+        "company": company,
+        "email": email,
+        "status": status,
+        "sent_at": s.TODAY if status == "Sent" else "",
+        "reply_at": "",
+        "notion_url": "",
     }
-    if email:
-        props["Email"] = {"email": email}
-    if status == "Sent":
-        props["Sent at"] = {"date": {"start": s.TODAY}}
-    page = s.notion("POST", "pages", {"parent": {"database_id": ids["tracker"]}, "properties": props})
-    return parse_tracker_row(page)
+    if s.get_env("NOTION_TOKEN"):
+        try:
+            ids = ensure_ui_schema()
+            props: dict = {
+                "Name": {"title": [{"text": {"content": name[:200]}}]},
+                "Company": s.rt(company),
+                "Status": {"select": {"name": status}},
+            }
+            if email:
+                props["Email"] = {"email": email}
+            if status == "Sent":
+                props["Sent at"] = {"date": {"start": s.TODAY}}
+            page = s.notion("POST", "pages", {"parent": {"database_id": ids["tracker"]}, "properties": props})
+            entry = parse_tracker_row(page)
+        except Exception:
+            pass
+    tpath = _tracker_path()
+    items = ustore.load_list(tpath)
+    items.insert(0, entry)
+    ustore.save_list(tpath, items)
+    return entry
 
 
 def update_tracker_entry(page_id: str, body: dict) -> dict:
-    props: dict = {}
-    if "status" in body:
-        st = body["status"]
-        if st not in TRACKER_STATUSES:
-            raise ValueError(f"Invalid status: {st}")
-        props["Status"] = {"select": {"name": st}}
-        if st == "Sent" and not body.get("sent_at"):
-            props["Sent at"] = {"date": {"start": s.TODAY}}
-        if st == "Replied" and not body.get("reply_at"):
-            props["Reply at"] = {"date": {"start": s.TODAY}}
-    if "email" in body:
-        props["Email"] = {"email": body["email"] or None}
-    if "company" in body:
-        props["Company"] = s.rt(body["company"])
-    if "name" in body and body["name"].strip():
-        props["Name"] = {"title": [{"text": {"content": body["name"].strip()[:200]}}]}
-    page = s.notion("PATCH", f"pages/{page_id}", {"properties": props})
-    return parse_tracker_row(page)
+    tpath = _tracker_path()
+    items = ustore.load_list(tpath)
+    updated_local = None
+    if "status" in body and body["status"] not in TRACKER_STATUSES:
+        raise ValueError(f"Invalid status: {body['status']}")
+    for row in items:
+        if str(row.get("id")) == str(page_id):
+            if "status" in body:
+                row["status"] = body["status"]
+                if body["status"] == "Sent" and not row.get("sent_at"):
+                    row["sent_at"] = s.TODAY
+                if body["status"] == "Replied" and not row.get("reply_at"):
+                    row["reply_at"] = s.TODAY
+            if "email" in body:
+                row["email"] = body["email"] or ""
+            if "company" in body:
+                row["company"] = body["company"]
+            if "name" in body and body["name"].strip():
+                row["name"] = body["name"].strip()[:200]
+            updated_local = row
+            break
+    if updated_local is not None:
+        ustore.save_list(tpath, items)
+
+    if s.get_env("NOTION_TOKEN") and not str(page_id).startswith("trk-"):
+        try:
+            props: dict = {}
+            if "status" in body:
+                st = body["status"]
+                props["Status"] = {"select": {"name": st}}
+                if st == "Sent" and not body.get("sent_at"):
+                    props["Sent at"] = {"date": {"start": s.TODAY}}
+                if st == "Replied" and not body.get("reply_at"):
+                    props["Reply at"] = {"date": {"start": s.TODAY}}
+            if "email" in body:
+                props["Email"] = {"email": body["email"] or None}
+            if "company" in body:
+                props["Company"] = s.rt(body["company"])
+            if "name" in body and body["name"].strip():
+                props["Name"] = {"title": [{"text": {"content": body["name"].strip()[:200]}}]}
+            page = s.notion("PATCH", f"pages/{page_id}", {"properties": props})
+            if updated_local is None:
+                return parse_tracker_row(page)
+        except Exception:
+            pass
+    if updated_local is None:
+        raise ValueError(f"Tracker entry '{page_id}' not found")
+    return updated_local
 
 
 def update_attention_done(page_id: str, done: bool) -> dict:
-    page = s.notion("PATCH", f"pages/{page_id}", {"properties": {"Done": {"checkbox": bool(done)}}})
-    return parse_attention_row(page)
+    apath = _attention_path()
+    items = ustore.load_list(apath)
+    updated_local = None
+    for row in items:
+        if str(row.get("id")) == str(page_id):
+            row["done"] = bool(done)
+            updated_local = row
+            break
+    if updated_local is not None:
+        ustore.save_list(apath, items)
+    if s.get_env("NOTION_TOKEN") and not str(page_id).startswith("att-"):
+        try:
+            page = s.notion("PATCH", f"pages/{page_id}", {"properties": {"Done": {"checkbox": bool(done)}}})
+            if updated_local is None:
+                return parse_attention_row(page)
+        except Exception:
+            pass
+    if updated_local is None:
+        raise ValueError(f"Attention item '{page_id}' not found")
+    return updated_local
 
 
 def _build_task_env(account_keys: dict[str, str] | None, workspace: dict[str, Path] | None) -> dict[str, str]:
     proc_env = {**os.environ, **{k: v for k, v in (account_keys or {}).items() if v}}
+    proc_env["APPLYBOT_UI_STORE"] = "1"
+    proc_env["APPLYBOT_FAST_SWEEP"] = "1"
     cur_pp = proc_env.get("PYTHONPATH", "")
     extra_pp = os.pathsep.join(p for p in sys.path if p)
     proc_env["PYTHONPATH"] = f"{extra_pp}{os.pathsep}{cur_pp}" if cur_pp else extra_pp
@@ -783,6 +972,9 @@ def _build_task_env(account_keys: dict[str, str] | None, workspace: dict[str, Pa
         proc_env["APPLYBOT_FILTERS_PATH"] = str(workspace["filters_json"])
         proc_env["APPLYBOT_PROFILE_INDEX"] = str(workspace["profile_index"])
         proc_env["APPLYBOT_RUNS_PATH"] = str(workspace["runs_jsonl"])
+        proc_env["APPLYBOT_SHORTLIST_PATH"] = str(workspace["shortlist_json"])
+        proc_env["APPLYBOT_ATTENTION_PATH"] = str(workspace["attention_json"])
+        proc_env["APPLYBOT_CARDS_PATH"] = str(workspace["cards_md"])
     return proc_env
 
 
@@ -1361,7 +1553,7 @@ def run_task_sync(
 
 
 def run_scheduled_daily_fetch(*, force: bool = False) -> list[dict]:
-    """Run the 8:00 AM curated sweep for accounts with 8 AM trigger + keys configured."""
+    """Run the 8:00 AM curated sweep directly to UI store for all accounts with 8 AM trigger enabled."""
     today_ist = datetime.now(s.IST).date().isoformat()
     results: list[dict] = []
     for uname in auth.list_accounts():
@@ -1373,8 +1565,6 @@ def run_scheduled_daily_fetch(*, force: bool = False) -> list[dict]:
             keys["NOTION_TOKEN"] = os.environ["NOTION_TOKEN"]
         if not keys.get("GROQ_API_KEY") and os.environ.get("GROQ_API_KEY"):
             keys["GROQ_API_KEY"] = os.environ["GROQ_API_KEY"]
-        if not (keys.get("NOTION_TOKEN") and keys.get("GROQ_API_KEY")):
-            continue
         ws = auth.workspace_paths(uname)
         flt = jf.load_filters(ws["filters_json"])
         if not flt.get("schedule_8am_enabled", True):

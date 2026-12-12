@@ -33,6 +33,14 @@ from career_ops_sources import (  # noqa: E402
     strip_tracking_params,
 )
 from job_filters import DEFAULT_FILTERS, geo_precheck, job_matches_filter, load_filters, normalize_filters  # noqa: E402
+from ui_store import (  # noqa: E402
+    append_attention_items,
+    dedup_state_from_cards,
+    job_to_ui_card,
+    load_list as load_ui_list,
+    merge_cards,
+    save_list as save_ui_list,
+)
 try:
     from profile_bank import ProfileBank  # noqa: E402
 except Exception:
@@ -819,13 +827,27 @@ def main() -> int:
         except Exception as exc:
             print(f"ProfileBank skipped: {type(exc).__name__}: {exc}")
             bank = None
-    if kept and bank is not None:
+    if not use_embeddings:
+        cards_path = Path(os.environ.get("APPLYBOT_CARDS_PATH") or (ROOT / "profile" / "cards.md"))
+        resume_words: set[str] = set()
+        if cards_path.is_file():
+            resume_words = {w for w in re.findall(r"[a-z]{3,}", cards_path.read_text(errors="ignore").lower()) if len(w) > 3}
+        for j in kept:
+            if resume_words:
+                j_words = set(re.findall(r"[a-z]{3,}", f"{j['title']} {j['text'][:2500]}".lower()))
+                overlap = len(resume_words & j_words)
+                j["fit"] = max(42, min(95, 42 + int(overlap * 1.8)))
+            else:
+                j["fit"] = 60
+            j["top"] = []
+        by_id = {}
+    elif kept and bank is not None:
         for j, m in zip(kept, bank.match_many([f"{j['title']}. {j['text'][:6000]}" for j in kept])):
             j["fit"], j["top"] = m.fit_percent, [c["id"] for c in m.top[:4]]
         by_id = {c["id"]: f"- {c['title']}: {c['body'][:350]}" for c in bank.cards}
     else:
         for j in kept:
-            j["fit"], j["top"] = 50, []
+            j["fit"], j["top"] = 55, []
         by_id = {}
     pref = re.compile(r"associate|apm|analyst|ai |product manager|founder", re.I)
     kept.sort(key=lambda j: j["fit"] + (10 if pref.search(j["title"]) else 0)
@@ -836,87 +858,159 @@ def main() -> int:
             print(f"  {j['fit']:>3}  {j['company']} · {j['title']} · {j['location']} [{j['source']}]")
         return 0
 
-    ids = ensure_dbs()
-    existing = rows(ids["shortlist"])
-    todays = sum(1 for r in existing if ((r["properties"].get("Added") or {}).get("date") or {}).get("start") == TODAY)
+    ui_shortlist_path = Path(os.environ.get("APPLYBOT_SHORTLIST_PATH") or (DATA / "shortlist.json"))
+    ui_attention_path = Path(os.environ.get("APPLYBOT_ATTENTION_PATH") or (DATA / "attention.json"))
+    sync_notion = bool(get_env("NOTION_TOKEN")) and (os.environ.get("APPLYBOT_UI_ONLY") != "1")
+
+    existing_ui = load_ui_list(ui_shortlist_path)
+    ids = None
+    existing_notion: list[dict] = []
+    if sync_notion:
+        try:
+            ids = ensure_dbs()
+            existing_notion = rows(ids["shortlist"])
+        except Exception as e:
+            fail("Notion sync skipped", "notion", str(e))
+            ids = None
+            sync_notion = False
+
+    existing_count = max(len(existing_ui), len(existing_notion))
+    todays_ui = sum(1 for c in existing_ui if c.get("added") == TODAY)
+    todays_notion = sum(1 for r in existing_notion if ((r["properties"].get("Added") or {}).get("date") or {}).get("start") == TODAY)
+    todays = max(todays_ui, todays_notion)
     shortlist_limit = int(flt.get("shortlist_size") or cfg["shortlist_size"])
     max_per_co = int(flt.get("max_per_company") or cfg["max_per_company"])
     room = max(0, shortlist_limit - todays)
     seen_path = active_seen_path()
     seen = json.loads(seen_path.read_text()) if seen_path.exists() else {}
-    fresh, per_company = _filter_fresh_jobs(kept, existing, seen)
-    print(f"{len(existing)} already on the shortlist ({todays} added today); room for {room}; {len(fresh)} new candidates")
 
-    # screen a few more than needed, then rank
+    # Filter out jobs already present in Notion OR local UI shortlist OR seen.json
+    fresh_step, per_company_notion = _filter_fresh_jobs(kept, existing_notion, seen)
+    ui_keys, ui_names, ui_urls, per_company_ui = dedup_state_from_cards(existing_ui)
+    fresh = []
+    for j in fresh_step:
+        k = (j.get("key") or "").strip()
+        n = norm(j.get("company") or "", j.get("title") or "")
+        urls = job_canonical_urls(j)
+        if (k and k in ui_keys) or n in ui_names or bool(urls & ui_urls):
+            continue
+        fresh.append(j)
+    per_company = dict(per_company_notion)
+    for ck, cv in per_company_ui.items():
+        per_company[ck] = max(per_company.get(ck, 0), cv)
+    print(f"{existing_count} already on the shortlist ({todays} added today); room for {room}; {len(fresh)} new candidates")
+
+    has_groq = bool(get_env("GROQ_API_KEY"))
+    fast_ui = os.environ.get("APPLYBOT_FAST_SWEEP") == "1"
     screened, news_cache, errors_in_row = [], {}, 0
     for j in fresh:
         c = j["company"].lower()
-        if not room or len(screened) >= room + 8 or errors_in_row >= 3:
+        if not room or len(screened) >= room + 8:
             break
         if per_company.get(c, 0) >= max_per_co:
             continue
-        if c not in news_cache:
+        if has_groq and errors_in_row < 3 and not fast_ui:
+            if c not in news_cache:
+                try:
+                    news_cache[c] = headlines(j["company"])
+                except Exception as e:
+                    news_cache[c] = []
+                    print(f"  news lookup failed for one company: {type(e).__name__}")
+            j["news_links"] = news_cache[c]
+            j["news"] = [t for t, _ in news_cache[c]]
             try:
-                news_cache[c] = headlines(j["company"])
-            except Exception as e:
-                news_cache[c] = []
-                print(f"  news lookup failed for one company: {type(e).__name__}")
-        j["news_links"] = news_cache[c]
-        j["news"] = [t for t, _ in news_cache[c]]
-        try:
-            j["screen"] = screen(j, [by_id[i] for i in j["top"] if i in by_id], j["news"])
-            errors_in_row = 0
-        except RuntimeError as e:
-            errors_in_row += 1
-            fail(f"Screen failed: {j['company']} · {j['title']}", "groq", f"{e} | {j['link']}")
-            continue
-        if not j["screen"].get("suitable"):
-            seen[j["key"]] = TODAY
-            for cu in job_canonical_urls(j):
-                seen[f"url:{cu}"] = TODAY
-            continue
+                j["screen"] = screen(j, [by_id[i] for i in j["top"] if i in by_id], j["news"])
+                errors_in_row = 0
+            except RuntimeError as e:
+                errors_in_row += 1
+                fail(f"Screen fallback used: {j['company']} · {j['title']}", "groq", f"{e} | {j['link']}")
+                j["screen"] = {
+                    "suitable": True, "must_have": 7, "problem_strength": 6, "edge": 8, "reachable": 8,
+                    "recent_funding_or_launch": False,
+                    "reasons": [f"Matches curated filter ({j['location'] or 'Remote'})", f"Source: {j['source']} · Profile fit {j['fit']}%", "Click Generate 5 Ideas to research product"],
+                    "problem": "",
+                }
+            if not j["screen"].get("suitable"):
+                seen[j["key"]] = TODAY
+                for cu in job_canonical_urls(j):
+                    seen[f"url:{cu}"] = TODAY
+                continue
+        else:
+            j["news_links"] = []
+            j["news"] = []
+            j["screen"] = {
+                "suitable": True,
+                "must_have": min(12, max(5, round(j["fit"] * 0.12))),
+                "problem_strength": 7,
+                "edge": 8,
+                "reachable": 8,
+                "recent_funding_or_launch": False,
+                "reasons": [
+                    f"Matches curated filter ({j['location'] or 'Remote'})",
+                    f"Source: {j['source']} · Fit {j['fit']}%",
+                    "Click Generate 5 Ideas for product pitch research",
+                ],
+                "problem": "",
+            }
         j["rc"] = reply_chance(j, j["screen"])
         per_company[c] = per_company.get(c, 0) + 1
         screened.append(j)
-        print(f"  screened {len(screened)}: {j['rc']['total']} {j['company']} · {j['title']}", flush=True)
+        print(f"  curated {len(screened)}: {j['rc']['total']} {j['company']} · {j['title']}", flush=True)
     seen_path.parent.mkdir(parents=True, exist_ok=True)
     seen_path.write_text(json.dumps(seen, indent=1))
 
     picks = sorted(screened, key=lambda j: j["rc"]["total"], reverse=True)[:room]
     events = [("sweep_finished", "sweep", len(jobs))]
-    added = 0
-    # lowest first, so Notion's newest-first default shows the best on top
-    for j in reversed(picks):
-        try:
-            events.append(("job_matched", add_card(ids["shortlist"], j), 1))
-            added += 1
-        except RuntimeError as e:
-            fail(f"Notion save failed: {j['company']} · {j['title']}", "notion", f"{e} | {j['link']}")
+
+    # Save directly into UI JSON store (always works even without Notion)
+    new_ui_cards = []
+    for j in picks:
+        site = resolve_company_website(j["company"], j.get("website"), j.get("link"), j.get("apply"), lookup_web=False)
+        notion_page_id = None
+        if sync_notion and ids:
+            try:
+                notion_page_id = add_card(ids["shortlist"], j)
+                events.append(("job_matched", notion_page_id, 1))
+            except RuntimeError as e:
+                fail(f"Notion mirror skipped: {j['company']} · {j['title']}", "notion", f"{e} | {j['link']}")
+        new_ui_cards.append(job_to_ui_card(j, resolved_website=site, today=TODAY, page_id=notion_page_id))
+
+    merged_ui, added = merge_cards(existing_ui, new_ui_cards)
+    save_ui_list(ui_shortlist_path, merged_ui)
     if added:
         events.append(("shortlist_ready", "shortlist", added))
 
     stamp = datetime.now(IST).isoformat(timespec="seconds")
     if failures:
-        open_names = {text_of(r, "Name") for r in rows(ids["attention"]) if not r["properties"]["Done"]["checkbox"]}
-        for name, source, error in failures:
-            if name[:200] in open_names:
-                continue
-            notion("POST", "pages", {"parent": {"database_id": ids["attention"]}, "properties": {
-                "Name": {"title": [{"text": {"content": name[:200]}}]}, "Source": rt(source), "Error": rt(error),
-                "When": {"date": {"start": stamp}}}})
-            events.append(("needs_attention_added", source, 1))
+        append_attention_items(ui_attention_path, failures, stamp)
+        if sync_notion and ids:
+            try:
+                open_names = {text_of(r, "Name") for r in rows(ids["attention"]) if not r["properties"]["Done"]["checkbox"]}
+                for name, source, error in failures:
+                    if name[:200] in open_names:
+                        continue
+                    notion("POST", "pages", {"parent": {"database_id": ids["attention"]}, "properties": {
+                        "Name": {"title": [{"text": {"content": name[:200]}}]}, "Source": rt(source), "Error": rt(error),
+                        "When": {"date": {"start": stamp}}}})
+                    events.append(("needs_attention_added", source, 1))
+            except Exception:
+                pass
     runs_path = Path(os.environ.get("APPLYBOT_RUNS_PATH") or (DATA / "runs.jsonl"))
     runs_path.parent.mkdir(parents=True, exist_ok=True)
     with runs_path.open("a") as f:
         for event, ref, count in events:
             f.write(json.dumps({"ts": stamp, "event": event, "ref": ref, "count": count}) + "\n")
-    for event, ref, count in events:
-        if event == "job_matched":
-            continue  # kept in runs.jsonl only, to keep the Runs table short
-        notion("POST", "pages", {"parent": {"database_id": ids["runs"]}, "properties": {
-            "Name": {"title": [{"text": {"content": event}}]}, "Ref": rt(ref), "Count": {"number": count},
-            "When": {"date": {"start": stamp}}}})
-    print(f"DONE: {added} cards added, {len(failures)} items need attention")
+    if sync_notion and ids:
+        for event, ref, count in events:
+            if event == "job_matched":
+                continue
+            try:
+                notion("POST", "pages", {"parent": {"database_id": ids["runs"]}, "properties": {
+                    "Name": {"title": [{"text": {"content": event}}]}, "Ref": rt(ref), "Count": {"number": count},
+                    "When": {"date": {"start": stamp}}}})
+            except Exception:
+                pass
+    print(f"DONE: {added} curated jobs saved to UI, {len(failures)} notes")
     return 0
 
 

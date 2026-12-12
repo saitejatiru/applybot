@@ -114,6 +114,9 @@ def workspace_paths(username: str) -> dict[str, Path]:
         "resume_tex": base / "profile" / "resume.tex",
         "profile_index": base / "profile_index",
         "filters_json": base / "filters.json",
+        "shortlist_json": base / "shortlist.json",
+        "tracker_json": base / "tracker.json",
+        "attention_json": base / "attention.json",
     }
 
 
