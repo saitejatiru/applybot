@@ -10,6 +10,7 @@ Run (from applybot/):  .venv/bin/python scripts/ui_server.py [--host 127.0.0.1] 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import mimetypes
 import os
@@ -52,19 +53,19 @@ NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 MODEL_OPTIONS = [
-    {"id": "auto", "label": "Auto: Fast + Accurate (Nemotron 3.5 Super 120B -> Mistral 4 -> Kimi K3.1)"},
-    {"id": "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b", "label": "NVIDIA · Nemotron 3.5 Super 120B (~8s, Recommended)"},
-    {"id": "nvidia:mistralai/mistral-large-4-1t-a52b", "label": "NVIDIA · Mistral Large 4 1T (~18s)"},
-    {"id": "nvidia:moonshotai/kimi-k3.1-pro", "label": "NVIDIA · Kimi K3.1 Pro (~26s, Best Copy)"},
-    {"id": "nvidia:nvidia/nemotron-3-ultra-550b-a55b", "label": "NVIDIA · Nemotron 3 Ultra 550B (Deep, slower)"},
+    {"id": "auto", "label": "Auto: Fast + Accurate (Nemotron 3.5 Super -> Nemotron 3 Ultra -> Groq)"},
+    {"id": "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b", "label": "NVIDIA · Nemotron 3.5 Super 120B (Fast, Recommended)"},
+    {"id": "nvidia:nvidia/nemotron-3-ultra-550b-a55b", "label": "NVIDIA · Nemotron 3 Ultra 550B (Fast, Deep)"},
+    {"id": "nvidia:mistralai/mistral-large-4-1t-a52b", "label": "NVIDIA · Mistral Large 4 1T"},
+    {"id": "nvidia:moonshotai/kimi-k3.1-pro", "label": "NVIDIA · Kimi K3.1 Pro"},
     {"id": "nvidia:z-ai/glm-5.3-flash", "label": "NVIDIA · GLM 5.3 Flash"},
-    {"id": "groq:openai/gpt-oss-120b", "label": "Groq · GPT-OSS 120B (Fallback)"},
+    {"id": "groq:openai/gpt-oss-120b", "label": "Groq · GPT-OSS 120B (Fast Fallback)"},
 ]
 AUTO_NVIDIA_CHAIN = (
     "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia:nvidia/nemotron-3-ultra-550b-a55b",
     "nvidia:mistralai/mistral-large-4-1t-a52b",
     "nvidia:moonshotai/kimi-k3.1-pro",
-    "nvidia:nvidia/nemotron-3-ultra-550b-a55b",
 )
 GROQ_CHAIN = tuple(f"groq:{m}" for m in s.GROQ_MODELS)
 PACKET_FILES = ("deck.pptx", "outreach.md", "deck_spec.json", "result.json", "deck.pdf")
@@ -286,10 +287,18 @@ def load_packet_info(page_id: str) -> dict | None:
             deck_spec = json.loads((folder / "deck_spec.json").read_text())
         except (OSError, json.JSONDecodeError):
             pass
+    pptx_b64 = ""
+    pptx_path = folder / "deck.pptx"
+    if pptx_path.is_file() and pptx_path.stat().st_size <= 1_500_000:
+        try:
+            pptx_b64 = base64.b64encode(pptx_path.read_bytes()).decode("ascii")
+        except OSError:
+            pptx_b64 = ""
     return {
         **res,
         "outreach_md": outreach_md,
         "deck_spec": deck_spec,
+        "pptx_base64": pptx_b64,
         "download_urls": {
             fn: f"/api/jobs/{_safe_id(page_id)}/packet/{fn}"
             for fn in PACKET_FILES
@@ -538,14 +547,19 @@ def call_llm_json(
     exclude_model: str | None = None,
     temperature: float = 0.35,
     max_tokens: int = 3600,
+    timeout: int | None = None,
 ):
     """Call NVIDIA NIM (preferred when NVIDIA_API_KEY is set) with Groq fallback, validating JSON."""
     candidates = _model_candidates(model_choice, exclude_model=exclude_model)
     if not candidates:
         raise RuntimeError("No LLM API key configured for this account (open API Keys to add NVIDIA or Groq key)")
 
+    req_timeout = timeout or (22 if os.environ.get("VERCEL") else 40)
+    started = time.monotonic()
     last_err = "No model succeeded"
     for spec in candidates:
+        if os.environ.get("VERCEL") and (time.monotonic() - started) > 42.0:
+            break
         provider, model_id = spec.split(":", 1)
         url = NVIDIA_URL if provider == "nvidia" else GROQ_URL
         key = s.get_env("NVIDIA_API_KEY") if provider == "nvidia" else s.get_env("GROQ_API_KEY")
@@ -567,8 +581,11 @@ def call_llm_json(
 
         for attempt in range(2):
             try:
-                resp = s.get_json(url, method="POST", headers={"Authorization": f"Bearer {key}"}, body=body, tries=1)
-                raw_text = resp["choices"][0]["message"]["content"]
+                resp = s.get_json(url, method="POST", headers={"Authorization": f"Bearer {key}"}, body=body, tries=1, timeout=req_timeout)
+                msg = ((resp.get("choices") or [{}])[0].get("message") or {})
+                raw_text = msg.get("content") or msg.get("reasoning_content") or ""
+                if not isinstance(raw_text, str) or not raw_text.strip():
+                    raise ValueError("Empty model response")
                 parsed = extract_json_object(raw_text)
                 return validator(parsed), spec
             except RuntimeError as exc:
@@ -582,6 +599,45 @@ def call_llm_json(
                 last_err = f"{spec}: {exc}"
                 break
     raise RuntimeError(last_err)
+
+
+def _hydrate_inline_context(page_id: str, body: dict) -> None:
+    """Seed local/ephemeral workspace from client payload if a fresh Vercel container lacks the card/ideas."""
+    job_card = body.get("job_card")
+    if isinstance(job_card, dict) and str(job_card.get("id") or "") == str(page_id):
+        spath = _shortlist_path()
+        existing = ustore.load_list(spath)
+        if not any(str(c.get("id")) == str(page_id) for c in existing):
+            merged, added = ustore.merge_cards(existing, [job_card])
+            if added:
+                ustore.save_list(spath, merged)
+    ideas_doc = body.get("ideas_doc")
+    if isinstance(ideas_doc, dict) and ideas_doc.get("ideas") and not load_saved_ideas(page_id):
+        save_ideas(page_id, ideas_doc)
+    deck_spec = body.get("deck_spec")
+    if isinstance(deck_spec, dict) and not (_packet_dir(page_id) / "deck_spec.json").is_file():
+        pdir = _packet_dir(page_id)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "deck_spec.json").write_text(json.dumps(deck_spec, indent=2), encoding="utf-8")
+
+
+def review_packet_for_job(page_id: str, body: dict | None = None) -> dict:
+    """Run deferred second-model review on an existing deck_spec and re-render deck.pptx."""
+    if isinstance(body, dict):
+        _hydrate_inline_context(page_id, body)
+    pdir = _packet_dir(page_id)
+    spec_file = pdir / "deck_spec.json"
+    if not spec_file.is_file():
+        raise ValueError("Deck spec not found — build PPTX first")
+    spec = json.loads(spec_file.read_text(encoding="utf-8"))
+    res_file = pdir / "result.json"
+    prev_res = json.loads(res_file.read_text(encoding="utf-8")) if res_file.is_file() else {}
+    used_model = prev_res.get("model") or ""
+    detail = get_job_detail(page_id)
+    refined_spec, review_info = pb.review_and_refine_deck(spec, detail, call_llm_json, used_model)
+    profile = pb.get_candidate_profile(_active_profile_dir(), username=_current_username())
+    pb.finalize_deck_outputs(refined_spec, pdir, used_model=used_model, review_info=review_info, profile=profile)
+    return load_packet_info(page_id) or {"review": review_info}
 
 
 # ---------------------------------------------------------------- Step 1 & Step 2
@@ -1438,6 +1494,7 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                     _sync_profile_to_notion(acc["username"])
                     self._send_json(200, {"filters": saved_f}, self._filters_cookie_header(acc["username"]))
                 elif m := re.fullmatch(r"/api/jobs/([^/]+)/stage", path):
+                    _hydrate_inline_context(m.group(1), body)
                     res = update_job_stage(
                         m.group(1),
                         body.get("stage", "Shortlisted"),
@@ -1448,6 +1505,7 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                     )
                     self._send_json(200, res)
                 elif m := re.fullmatch(r"/api/jobs/([^/]+)/ideas", path):
+                    _hydrate_inline_context(m.group(1), body)
                     doc = generate_ideas_for_job(
                         m.group(1),
                         regenerate=bool(body.get("regenerate", False)),
@@ -1456,6 +1514,7 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                     )
                     self._send_json(200, doc)
                 elif m := re.fullmatch(r"/api/jobs/([^/]+)/select_idea", path):
+                    _hydrate_inline_context(m.group(1), body)
                     res = select_idea_for_job(
                         m.group(1),
                         int(body["index"]),
@@ -1466,6 +1525,7 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                     )
                     self._send_json(200, res)
                 elif m := re.fullmatch(r"/api/jobs/([^/]+)/packet", path):
+                    _hydrate_inline_context(m.group(1), body)
                     res = build_packet_for_job(
                         m.group(1),
                         model_choice=body.get("model"),
@@ -1473,6 +1533,8 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                         custom_idea=body.get("custom_idea"),
                     )
                     self._send_json(200, res)
+                elif m := re.fullmatch(r"/api/jobs/([^/]+)/review", path):
+                    self._send_json(200, review_packet_for_job(m.group(1), body))
                 elif path == "/api/tracker":
                     self._send_json(200, create_tracker_entry(body))
                 elif path == "/api/run":

@@ -344,7 +344,7 @@ function renderStep2Section(detail) {
         </div>
         <div style="display:flex; gap:6px; flex-wrap:wrap;">
           <button class="btn btn-primary btn-sm" id="btn-preview-ppt">Preview PPT Slides</button>
-          ${urls['deck.pptx'] ? `<a class="btn btn-sm" href="${esc(urls['deck.pptx'])}">Download PPTX ↓</a>` : ''}
+          ${(urls['deck.pptx'] || pkt.pptx_base64) ? `<a class="btn btn-sm" id="btn-download-pptx" href="${esc(_packetDownloadHref(pkt))}" download="deck.pptx">Download PPTX ↓</a>` : ''}
           ${urls['outreach.md'] ? `<a class="btn btn-sm" href="${esc(urls['outreach.md'])}" target="_blank">Outreach.md ↗</a>` : ''}
           <button class="btn btn-ghost btn-sm" id="btn-build-packet">Rebuild PPTX</button>
         </div>
@@ -591,13 +591,29 @@ function renderPptSlide() {
   $('#ppt-next').disabled = state.pptSlideIdx === 9;
 }
 
+function _packetDownloadHref(pkt) {
+  if (pkt?.pptx_base64) {
+    try {
+      const bin = atob(pkt.pptx_base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' });
+      return URL.createObjectURL(blob);
+    } catch {
+      // fall back to server URL
+    }
+  }
+  return (pkt?.download_urls || {})['deck.pptx'] || '#';
+}
+
 function openPptPreview(pkt) {
   state.pptPacket = pkt;
   state.pptSlideIdx = 0;
   $('#ppt-viewer-title').textContent = `${pkt.company || ''} — ${pkt.feature_name || '10-Slide Deck'}`;
   $('#ppt-viewer-sub').textContent = pkt.role || '';
   const dl = $('#ppt-download-link');
-  dl.href = (pkt.download_urls || {})['deck.pptx'] || '#';
+  dl.href = _packetDownloadHref(pkt);
+  dl.setAttribute('download', 'deck.pptx');
   const labels = ['01 Opportunity', '02 Observation', '03 Evidence', '04 Business Case', '05 Solution', '06 Before/After', '07 Mockup', '08 Experiment', '09 30/60/90', '10 Why Me'];
   $('#ppt-thumbs').innerHTML = labels.map((lbl, idx) => `<button class="ppt-thumb" data-s="${idx}">${lbl}</button>`).join('');
   $$('.ppt-thumb').forEach((b) => b.addEventListener('click', () => { state.pptSlideIdx = Number(b.dataset.s); renderPptSlide(); }));
@@ -753,18 +769,35 @@ function mergeUpdatedJob(updated) {
   }
 }
 
+async function _maybeRunDeferredReview(id, packetInfo) {
+  if (!packetInfo || packetInfo.review?.status !== 'deferred') return;
+  const cur = state.detailCache[id] || state.shortlist.find((j) => j.id === id);
+  try {
+    const refined = await api(`/api/jobs/${encodeURIComponent(id)}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ job_card: cur, ideas_doc: cur?.ideas_doc, deck_spec: packetInfo.deck_spec }),
+    });
+    const latest = state.detailCache[id] || state.shortlist.find((j) => j.id === id);
+    mergeUpdatedJob({ ...latest, has_packet: true, packet: refined });
+    toast('Second-model clarity review complete & PPTX updated!');
+  } catch {
+    // keep the already-built PPTX cleanly
+  }
+}
+
 async function handleShortlist(id) {
   state.busyIds.add(id);
   const website = $('#input-website')?.value?.trim() || null;
-  renderJobDetail(state.detailCache[id] || state.shortlist.find((j) => j.id === id));
+  const cur = state.detailCache[id] || state.shortlist.find((j) => j.id === id);
+  renderJobDetail(cur);
   try {
     const updated = await api(`/api/jobs/${encodeURIComponent(id)}/stage`, {
       method: 'POST',
-      body: JSON.stringify({ stage: 'Shortlisted', generate_ideas: true, model: state.selectedModel, website }),
+      body: JSON.stringify({ stage: 'Shortlisted', generate_ideas: true, model: state.selectedModel, website, job_card: cur }),
     });
     state.busyIds.delete(id);
     mergeUpdatedJob(updated);
-    toast('Step 1 complete: shortlisted in Notion & 5 ranked ideas ready!');
+    toast('Step 1 complete: shortlisted & 5 ranked ideas ready!');
   } catch (err) {
     state.busyIds.delete(id);
     renderJobDetail(state.detailCache[id] || state.shortlist.find((j) => j.id === id));
@@ -773,13 +806,14 @@ async function handleShortlist(id) {
 }
 
 async function handleStageChange(id, stage) {
+  const cur = state.detailCache[id] || state.shortlist.find((j) => j.id === id);
   try {
     const updated = await api(`/api/jobs/${encodeURIComponent(id)}/stage`, {
       method: 'POST',
-      body: JSON.stringify({ stage, model: state.selectedModel }),
+      body: JSON.stringify({ stage, model: state.selectedModel, job_card: cur }),
     });
     mergeUpdatedJob(updated);
-    toast(`Moved to ${stage} in Notion`);
+    toast(`Moved to ${stage}`);
   } catch (err) {
     toast(`Update failed: ${err.message}`, true);
   }
@@ -788,11 +822,12 @@ async function handleStageChange(id, stage) {
 async function handleGenerateIdeas(id, regenerate) {
   state.busyIds.add(id);
   const website = $('#input-website')?.value?.trim() || null;
-  renderJobDetail(state.detailCache[id] || state.shortlist.find((j) => j.id === id));
+  const cur = state.detailCache[id] || state.shortlist.find((j) => j.id === id);
+  renderJobDetail(cur);
   try {
     const ideasDoc = await api(`/api/jobs/${encodeURIComponent(id)}/ideas`, {
       method: 'POST',
-      body: JSON.stringify({ regenerate, model: state.selectedModel, website }),
+      body: JSON.stringify({ regenerate, model: state.selectedModel, website, job_card: cur }),
     });
     state.busyIds.delete(id);
     const updated = { ...(state.detailCache[id] || state.shortlist.find((j) => j.id === id)), has_ideas: true, ideas_doc: ideasDoc };
@@ -829,12 +864,21 @@ async function handlePickIdea(id, index, buildDeck, customIdea) {
   try {
     const updated = await api(`/api/jobs/${encodeURIComponent(id)}/select_idea`, {
       method: 'POST',
-      body: JSON.stringify({ index, finalize: true, build_deck: buildDeck, custom_idea: customIdea, model: state.selectedModel }),
+      body: JSON.stringify({
+        index,
+        finalize: true,
+        build_deck: buildDeck,
+        custom_idea: customIdea,
+        model: state.selectedModel,
+        job_card: cur,
+        ideas_doc: cur?.ideas_doc,
+      }),
     });
     state.packetBusyIds.delete(id);
     delete state.buildingIdeaIndex[id];
     mergeUpdatedJob(updated);
-    toast(buildDeck ? `Step 2 complete: 10-slide PPTX ready for Idea #${index}!` : `Picked Idea #${index} & finalized in Notion`);
+    toast(buildDeck ? `Step 2 complete: 10-slide PPTX ready for Idea #${index}!` : `Picked Idea #${index} & finalized`);
+    if (buildDeck && updated.packet) _maybeRunDeferredReview(id, updated.packet);
   } catch (err) {
     state.packetBusyIds.delete(id);
     delete state.buildingIdeaIndex[id];
@@ -846,17 +890,25 @@ async function handlePickIdea(id, index, buildDeck, customIdea) {
 async function handleBuildPacket(id, selectedIndex = null, customIdea = null) {
   state.packetBusyIds.add(id);
   state.buildingIdeaIndex[id] = selectedIndex || 1;
-  renderJobDetail(state.detailCache[id] || state.shortlist.find((j) => j.id === id));
+  const cur = state.detailCache[id] || state.shortlist.find((j) => j.id === id);
+  renderJobDetail(cur);
   try {
     const packetInfo = await api(`/api/jobs/${encodeURIComponent(id)}/packet`, {
       method: 'POST',
-      body: JSON.stringify({ model: state.selectedModel, selected_index: selectedIndex, custom_idea: customIdea }),
+      body: JSON.stringify({
+        model: state.selectedModel,
+        selected_index: selectedIndex,
+        custom_idea: customIdea,
+        job_card: cur,
+        ideas_doc: cur?.ideas_doc,
+      }),
     });
     state.packetBusyIds.delete(id);
     delete state.buildingIdeaIndex[id];
     const updated = { ...(state.detailCache[id] || state.shortlist.find((j) => j.id === id)), has_packet: true, packet: packetInfo };
     mergeUpdatedJob(updated);
     toast('Built 10-slide editable PPTX & outreach messages!');
+    _maybeRunDeferredReview(id, packetInfo);
   } catch (err) {
     state.packetBusyIds.delete(id);
     delete state.buildingIdeaIndex[id];

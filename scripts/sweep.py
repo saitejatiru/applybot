@@ -145,7 +145,7 @@ YEARS = re.compile(r"(\d{1,2})\s*(?:\+|-|–|to)?\s*(?:\d{1,2})?\s*\+?\s*(?:year
 
 # ---------------------------------------------------------------- http
 
-def fetch(url: str, method="GET", headers=None, body=None, tries=3):
+def fetch(url: str, method="GET", headers=None, body=None, tries=3, timeout=45):
     """Bytes of the response. Retries with backoff; raises RuntimeError with a short, key-free reason."""
     last = ""
     for i in range(tries):
@@ -157,7 +157,7 @@ def fetch(url: str, method="GET", headers=None, body=None, tries=3):
             req.add_header(k, v)
         wait = 2 ** (i + 1)
         try:
-            with urllib.request.urlopen(req, timeout=45) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read()
         except urllib.error.HTTPError as e:
             detail = ""

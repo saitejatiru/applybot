@@ -1090,6 +1090,45 @@ def review_and_refine_deck(
     return spec, review_summary
 
 
+def finalize_deck_outputs(
+    spec: dict,
+    out_dir: Path,
+    *,
+    used_model: str,
+    review_info: dict,
+    profile: dict,
+) -> dict:
+    """Render PPTX, write outreach/deck_spec/result files, and return the packet payload."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rendered = render_template_pptx(spec, out_dir / "deck.pptx", candidate_name=profile["name"])
+
+    outreach_md = (
+        f"# {rendered['company']} — {rendered['feature_name']}\n\n"
+        f"## 3-Line Deck Summary\n"
+        + "\n".join(f"- {ln}" for ln in rendered["summary_lines"])
+        + f"\n\n## Founder Outreach ({rendered['qa']['founder_words']}/80 words)\n\n"
+        + f"```text\n{rendered['founder_outreach']}\n```\n\n"
+        + f"## HR Outreach ({rendered['qa']['hr_words']}/80 words)\n\n"
+        + f"```text\n{rendered['hr_outreach']}\n```\n"
+    )
+    (out_dir / "deck_spec.json").write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    (out_dir / "outreach.md").write_text(outreach_md, encoding="utf-8")
+
+    result = {
+        "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "candidate_name": profile["name"],
+        "model": used_model,
+        "review": review_info,
+        "template_used": TEMPLATE_PPTX.name,
+        "is_sample_profile": profile["is_sample"],
+        "outreach_md": outreach_md,
+        "files": ["deck.pptx", "outreach.md", "deck_spec.json"],
+        **rendered,
+    }
+    (out_dir / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return result
+
+
 def run_step2_build_deck(
     detail: dict,
     step1_doc: dict | None,
@@ -1103,6 +1142,7 @@ def run_step2_build_deck(
     username: str = "",
 ) -> dict:
     """Step 2: Generate the 10-slide spec, cross-review with a second model for brevity/clarity, and render PPTX."""
+    started = time.monotonic()
     chosen_idea = None
     if step1_doc and step1_doc.get("ideas"):
         idx = selected_index or step1_doc.get("selected_index") or 1
@@ -1151,38 +1191,19 @@ def run_step2_build_deck(
         temperature=0.3,
         max_tokens=4000,
     )
-    out_dir.mkdir(parents=True, exist_ok=True)
     review_info = {"status": "skipped", "reason": "disabled"}
     if run_review:
-        try:
-            spec, review_info = review_and_refine_deck(spec, detail, call_llm_fn, used_model)
-        except Exception as exc:
-            review_info = {"status": "skipped", "reason": f"{type(exc).__name__}: {exc}", "generator_model": used_model}
+        elapsed = time.monotonic() - started
+        if os.environ.get("VERCEL") and elapsed > 24.0:
+            review_info = {
+                "status": "deferred",
+                "reason": "Completing PPTX first under Vercel 60s limit; running second-model review next.",
+                "generator_model": used_model,
+            }
+        else:
+            try:
+                spec, review_info = review_and_refine_deck(spec, detail, call_llm_fn, used_model)
+            except Exception as exc:
+                review_info = {"status": "skipped", "reason": f"{type(exc).__name__}: {exc}", "generator_model": used_model}
 
-    rendered = render_template_pptx(spec, out_dir / "deck.pptx", candidate_name=profile["name"])
-
-    outreach_md = (
-        f"# {rendered['company']} — {rendered['feature_name']}\n\n"
-        f"## 3-Line Deck Summary\n"
-        + "\n".join(f"- {ln}" for ln in rendered["summary_lines"])
-        + f"\n\n## Founder Outreach ({rendered['qa']['founder_words']}/80 words)\n\n"
-        + f"```text\n{rendered['founder_outreach']}\n```\n\n"
-        + f"## HR Outreach ({rendered['qa']['hr_words']}/80 words)\n\n"
-        + f"```text\n{rendered['hr_outreach']}\n```\n"
-    )
-    (out_dir / "deck_spec.json").write_text(json.dumps(spec, indent=2), encoding="utf-8")
-    (out_dir / "outreach.md").write_text(outreach_md, encoding="utf-8")
-
-    result = {
-        "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "candidate_name": profile["name"],
-        "model": used_model,
-        "review": review_info,
-        "template_used": TEMPLATE_PPTX.name,
-        "is_sample_profile": profile["is_sample"],
-        "outreach_md": outreach_md,
-        "files": ["deck.pptx", "outreach.md", "deck_spec.json"],
-        **rendered,
-    }
-    (out_dir / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-    return result
+    return finalize_deck_outputs(spec, out_dir, used_model=used_model, review_info=review_info, profile=profile)
