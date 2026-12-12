@@ -176,7 +176,13 @@ def _tag_text(elem: ET.Element, tag_name: str) -> str:
 
 # ------------------------------------------------ multi-employer job boards
 
-def fetch_weworkremotely(*, job_fn: Callable, fetch_fn: Callable, when_fn: Callable, **_kw) -> list[dict]:
+def _geo_allow(location: str | None, *, remote_flag: bool = False, text: str = "", geo_fn=None) -> bool:
+    if geo_fn is not None:
+        return bool(geo_fn(location, remote_flag=remote_flag, text=text))
+    return location_is_open_or_india(location, remote_flag=remote_flag, text=text)
+
+
+def fetch_weworkremotely(*, job_fn: Callable, fetch_fn: Callable, when_fn: Callable, geo_fn=None, **_kw) -> list[dict]:
     """Fetch jobs from We Work Remotely public RSS feed (career-ops/providers/weworkremotely.mjs)."""
     raw_xml = fetch_fn("https://weworkremotely.com/remote-jobs.rss")
     root = ET.fromstring(raw_xml.decode("utf-8", errors="replace"))
@@ -192,7 +198,7 @@ def fetch_weworkremotely(*, job_fn: Callable, fetch_fn: Callable, when_fn: Calla
         state = _tag_text(item, "state")
         loc_parts = [p for p in (region, country, state) if p]
         location = ", ".join(dict.fromkeys(loc_parts)) or "Remote"
-        if not location_is_open_or_india(location, remote_flag=True):
+        if not _geo_allow(location, remote_flag=True, geo_fn=geo_fn):
             continue
         link = strip_tracking_params(_tag_text(item, "guid") or _tag_text(item, "link"))
         if not link:
@@ -204,7 +210,7 @@ def fetch_weworkremotely(*, job_fn: Callable, fetch_fn: Callable, when_fn: Calla
     return out
 
 
-def fetch_workingnomads(*, job_fn: Callable, get_json_fn: Callable, when_fn: Callable, **_kw) -> list[dict]:
+def fetch_workingnomads(*, job_fn: Callable, get_json_fn: Callable, when_fn: Callable, geo_fn=None, **_kw) -> list[dict]:
     """Fetch jobs from Working Nomads public JSON feed (career-ops/providers/workingnomads.mjs)."""
     rows = get_json_fn("https://www.workingnomads.com/api/exposed_jobs/")
     if not isinstance(rows, list):
@@ -217,7 +223,7 @@ def fetch_workingnomads(*, job_fn: Callable, get_json_fn: Callable, when_fn: Cal
         location = (j.get("location") or "Remote").strip()
         if not (url and title and company):
             continue
-        if not location_is_open_or_india(location, remote_flag=True):
+        if not _geo_allow(location, remote_flag=True, geo_fn=geo_fn):
             continue
         jid = url.rstrip("/").rsplit("/", 1)[-1] or re.sub(r"[^a-z0-9]+", "-", f"{company}-{title}".lower())[:80]
         posted = _parse_pubdate(j.get("pub_date"), when_fn)
@@ -225,7 +231,7 @@ def fetch_workingnomads(*, job_fn: Callable, get_json_fn: Callable, when_fn: Cal
     return out
 
 
-def fetch_arbeitnow(*, job_fn: Callable, get_json_fn: Callable, when_fn: Callable, max_pages: int = 2, **_kw) -> list[dict]:
+def fetch_arbeitnow(*, job_fn: Callable, get_json_fn: Callable, when_fn: Callable, geo_fn=None, max_pages: int = 2, **_kw) -> list[dict]:
     """Fetch jobs from Arbeitnow public JSON API (career-ops/providers/arbeitnow.mjs)."""
     out: list[dict] = []
     for page in range(1, max_pages + 1):
@@ -243,7 +249,7 @@ def fetch_arbeitnow(*, job_fn: Callable, get_json_fn: Callable, when_fn: Callabl
                 loc = f"{loc}, Remote".strip(", ") if loc else "Remote"
             if not (url and title and company):
                 continue
-            if not location_is_open_or_india(loc, remote_flag=is_remote, text=j.get("description") or ""):
+            if not _geo_allow(loc, remote_flag=is_remote, text=j.get("description") or "", geo_fn=geo_fn):
                 continue
             jid = str(j.get("slug") or url.rstrip("/").rsplit("/", 1)[-1])
             posted = _parse_pubdate(j.get("created_at"), when_fn)
@@ -279,7 +285,7 @@ def _parse_hn_header(first_line: str) -> tuple[str, str, str]:
     return company[:120], role[:160], location[:120]
 
 
-def fetch_hackernews(*, job_fn: Callable, get_json_fn: Callable, when_fn: Callable, title_ok_re=None, **_kw) -> list[dict]:
+def fetch_hackernews(*, job_fn: Callable, get_json_fn: Callable, when_fn: Callable, title_ok_re=None, geo_fn=None, **_kw) -> list[dict]:
     """Fetch latest Ask HN: Who is hiring? thread via Algolia API (career-ops/providers/hackernews.mjs)."""
     search = get_json_fn("https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring&hitsPerPage=5")
     hits = search.get("hits") or [] if isinstance(search, dict) else []
@@ -299,7 +305,7 @@ def fetch_hackernews(*, job_fn: Callable, get_json_fn: Callable, when_fn: Callab
             continue
         if title_ok_re and not title_ok_re.search(role):
             continue
-        if not location_is_open_or_india(location, remote_flag=("remote" in first_line.lower()), text=first_line):
+        if not _geo_allow(location, remote_flag=("remote" in first_line.lower()), text=first_line, geo_fn=geo_fn):
             continue
         urls = _extract_hn_urls(raw_html)
         job_url = next((u for u in urls if _JOB_LINK_HINT_RE.search(u)), None)

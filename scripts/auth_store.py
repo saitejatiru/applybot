@@ -113,6 +113,7 @@ def workspace_paths(username: str) -> dict[str, Path]:
         "cards_md": base / "profile" / "cards.md",
         "resume_tex": base / "profile" / "resume.tex",
         "profile_index": base / "profile_index",
+        "filters_json": base / "filters.json",
     }
 
 
@@ -205,6 +206,23 @@ def authenticate(username: str, password: str) -> dict | None:
     return acc
 
 
+def _clean_key_input(key_name: str, raw: str | None) -> str | None:
+    """Normalize pasted API keys (strip Bearer prefix, KEY= prefix, quotes, spaces; ignore masked UI previews)."""
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    if val == "":
+        return ""
+    if "••••" in val or val.startswith("***"):
+        return None
+    val = val.strip().strip('"').strip("'").strip()
+    if val.upper().startswith(f"{key_name}="):
+        val = val.split("=", 1)[1].strip().strip('"').strip("'").strip()
+    if val.lower().startswith("bearer "):
+        val = val[7:].strip()
+    return val.strip().strip('"').strip("'").strip()
+
+
 def update_account_keys(username: str, updates: dict[str, str]) -> dict:
     acc = get_account(username)
     if not acc:
@@ -213,10 +231,12 @@ def update_account_keys(username: str, updates: dict[str, str]) -> dict:
     for k in KEY_NAMES:
         if k not in updates:
             continue
-        val = (updates[k] or "").strip()
-        if val:
-            keys[k] = val
-        elif updates[k] == "":
+        cleaned = _clean_key_input(k, updates[k])
+        if cleaned is None:
+            continue
+        if cleaned:
+            keys[k] = cleaned
+        else:
             keys.pop(k, None)
     acc["keys"] = keys
     acc["keys_updated_at"] = int(time.time())
@@ -419,6 +439,24 @@ def decrypt_profile_vault(token: str | None, expected_username: str | None = Non
     if expected_username and u != expected_username.strip().lower():
         return None
     return data
+
+
+def encrypt_filters_vault(username: str, filters: dict) -> str:
+    """Compress & encrypt per-account job filters into a compact cookie token."""
+    obj = {"u": username.strip().lower(), "f": filters}
+    tok = _seal_compressed(b"filters:", obj)
+    return tok if len(tok) <= 3800 else ""
+
+
+def decrypt_filters_vault(token: str | None, expected_username: str | None = None) -> dict | None:
+    data = _open_compressed(b"filters:", token)
+    if not isinstance(data, dict):
+        return None
+    u = (data.get("u") or "").strip().lower()
+    if expected_username and u != expected_username.strip().lower():
+        return None
+    f = data.get("f")
+    return f if isinstance(f, dict) else None
 
 
 def verify_session(token: str | None) -> str | None:

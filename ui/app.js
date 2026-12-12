@@ -3,6 +3,9 @@ const state = {
   username: null,
   candidateName: '',
   keysMasked: {},
+  filters: null,
+  filterPresets: {},
+  allSources: [],
   authMode: 'login',
   shortlist: [],
   tracker: [],
@@ -77,6 +80,9 @@ function renderTopControls(data) {
     $('#btn-logout').classList.remove('hidden');
   }
   if (data.keys_masked) state.keysMasked = data.keys_masked;
+  if (data.filters) state.filters = data.filters;
+  if (data.filter_presets) state.filterPresets = data.filter_presets;
+  if (data.all_sources) state.allSources = data.all_sources;
 
   const sel = $('#model-select');
   const opts = data.model_options || [];
@@ -1096,6 +1102,83 @@ async function saveProfilePayload(text, filename = '') {
   toast(saved.has_latex ? `Saved LaTeX & profile for @${state.username || 'account'}!` : `Saved profile for @${state.username || 'account'}!`);
 }
 
+function _fillFiltersModal(flt, presets = state.filterPresets, allSources = state.allSources) {
+  if (!flt) return;
+  $('#filters-username').textContent = state.username ? `@${state.username}` : '';
+  const pbar = $('#filter-presets-bar');
+  if (pbar && Object.keys(presets || {}).length) {
+    pbar.innerHTML = Object.entries(presets).map(([id, p]) => `<button type="button" class="btn btn-ghost btn-sm flt-preset" data-preset="${esc(id)}">${esc(p.label)}</button>`).join('');
+    pbar.querySelectorAll('.flt-preset').forEach((b) => {
+      b.addEventListener('click', () => {
+        const merged = { ...flt, ...(presets[b.dataset.preset]?.filters || {}) };
+        _fillFiltersModal(merged, presets, allSources);
+        toast(`Applied preset: ${presets[b.dataset.preset]?.label}`);
+      });
+    });
+  }
+  $('#flt-work-mode').value = flt.work_mode || 'remote_or_onsite';
+  $('#flt-exp-min').value = flt.min_experience_years ?? 0;
+  $('#flt-exp-max').value = flt.max_experience_years ?? 3;
+  $('#flt-shortlist-size').value = flt.shortlist_size ?? 20;
+  $('#flt-max-co').value = flt.max_per_company ?? 2;
+  $('#flt-curated-only').checked = flt.curated_only !== false;
+  $('#flt-global-remote').checked = flt.allow_global_remote !== false;
+  $('#flt-unspec-exp').checked = flt.include_unspecified_experience !== false;
+  $('#flt-sched-8am').checked = flt.schedule_8am_enabled !== false;
+  $('#flt-loc-inc').value = (flt.locations_include || []).join(', ');
+  $('#flt-loc-exc').value = (flt.locations_exclude || []).join(', ');
+  $('#flt-title-inc').value = (flt.title_include || []).join(', ');
+  $('#flt-title-exc').value = (flt.title_exclude || []).join(', ');
+  $('#flt-desc-inc').value = (flt.description_include || []).join(', ');
+  $('#flt-desc-exc').value = (flt.description_exclude || []).join(', ');
+  $('#flt-age-ats').value = flt.max_age_ats_days ?? 45;
+  $('#flt-age-search').value = flt.max_age_search_days ?? 21;
+  $('#flt-min-words').value = flt.min_description_words ?? 40;
+  const enabledSet = new Set(flt.enabled_sources || allSources || []);
+  const sbox = $('#flt-sources-box');
+  if (sbox) {
+    sbox.innerHTML = (allSources || []).map((src) =>
+      `<label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" class="flt-src-chk" value="${esc(src)}" ${enabledSet.has(src) ? 'checked' : ''} /> ${esc(src)}</label>`
+    ).join('');
+  }
+  const lastRun = flt.last_scheduled_run_date ? ` Last 8 AM run: ${flt.last_scheduled_run_date}.` : '';
+  $('#flt-sched-note').innerHTML = `Trigger runs daily at <strong>08:00 AM IST</strong> (<code>30 2 * * *</code> via GitHub Actions, Vercel Cron <code>/api/cron/daily-fetch</code>, &amp; local UI server).${esc(lastRun)}`;
+}
+
+function _readFiltersModal() {
+  const split = (id) => ($(id)?.value || '').split(/[,;\n]+/).map((s) => s.trim()).filter(Boolean);
+  const sources = Array.from(document.querySelectorAll('.flt-src-chk:checked')).map((c) => c.value);
+  return {
+    work_mode: $('#flt-work-mode').value,
+    min_experience_years: Number($('#flt-exp-min').value || 0),
+    max_experience_years: Number($('#flt-exp-max').value || 3),
+    shortlist_size: Number($('#flt-shortlist-size').value || 20),
+    max_per_company: Number($('#flt-max-co').value || 2),
+    curated_only: $('#flt-curated-only').checked,
+    allow_global_remote: $('#flt-global-remote').checked,
+    include_unspecified_experience: $('#flt-unspec-exp').checked,
+    schedule_8am_enabled: $('#flt-sched-8am').checked,
+    locations_include: split('#flt-loc-inc'),
+    locations_exclude: split('#flt-loc-exc'),
+    title_include: split('#flt-title-inc'),
+    title_exclude: split('#flt-title-exc'),
+    description_include: split('#flt-desc-inc'),
+    description_exclude: split('#flt-desc-exc'),
+    max_age_ats_days: Number($('#flt-age-ats').value || 45),
+    max_age_search_days: Number($('#flt-age-search').value || 21),
+    min_description_words: Number($('#flt-min-words').value || 40),
+    enabled_sources: sources,
+  };
+}
+
+async function saveAccountFilters() {
+  const payload = _readFiltersModal();
+  const res = await api('/api/filters', { method: 'POST', body: JSON.stringify({ filters: payload }) });
+  state.filters = res.filters;
+  toast(`Saved curated filters for @${state.username || 'account'}!`);
+  return res.filters;
+}
+
 function bindEvents() {
   $$('.tab').forEach((tab) => {
     tab.addEventListener('click', () => {
@@ -1233,6 +1316,48 @@ function bindEvents() {
     $('#user-badge').classList.add('hidden');
     $('#btn-logout').classList.add('hidden');
     checkAuthAndBoot();
+  });
+
+  $('#btn-filters').addEventListener('click', async () => {
+    $('#filters-modal').classList.remove('hidden');
+    try {
+      const info = await api('/api/filters');
+      state.filters = info.filters;
+      state.filterPresets = info.presets || {};
+      state.allSources = info.all_sources || [];
+      _fillFiltersModal(info.filters, info.presets, info.all_sources);
+    } catch (err) {
+      toast(`Failed loading filters: ${err.message}`, true);
+    }
+  });
+  $('#btn-close-filters').addEventListener('click', () => $('#filters-modal').classList.add('hidden'));
+  $$('.flt-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const inp = $('#flt-loc-inc');
+      const cur = inp.value.split(/[,;\n]+/).map((s) => s.trim()).filter(Boolean);
+      const city = chip.dataset.city;
+      if (!cur.some((x) => x.toLowerCase() === city.toLowerCase())) {
+        cur.push(city);
+        inp.value = cur.join(', ');
+      }
+    });
+  });
+  $('#btn-save-filters').addEventListener('click', async () => {
+    try {
+      await saveAccountFilters();
+      $('#filters-modal').classList.add('hidden');
+    } catch (err) {
+      toast(`Failed saving filters: ${err.message}`, true);
+    }
+  });
+  $('#btn-save-and-sweep').addEventListener('click', async () => {
+    try {
+      await saveAccountFilters();
+      $('#filters-modal').classList.add('hidden');
+      await triggerRun('sweep');
+    } catch (err) {
+      toast(`Failed: ${err.message}`, true);
+    }
   });
 
   $('#btn-keys').addEventListener('click', async () => {

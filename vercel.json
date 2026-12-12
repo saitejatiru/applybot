@@ -7,6 +7,9 @@
       "excludeFiles": "{tests/**,docs/**,.venv/**,data/**,profile/**,out/**}"
     }
   },
+  "crons": [
+    { "path": "/api/cron/daily-fetch", "schedule": "30 2 * * *" }
+  ],
   "rewrites": [
     { "source": "/(.*)", "destination": "/api/index.py" }
   ]

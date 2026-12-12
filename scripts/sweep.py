@@ -31,6 +31,7 @@ from career_ops_sources import (  # noqa: E402
     job_canonical_urls,
     strip_tracking_params,
 )
+from job_filters import DEFAULT_FILTERS, geo_precheck, job_matches_filter, load_filters, normalize_filters  # noqa: E402
 from profile_bank import ProfileBank  # noqa: E402
 from smoke import load_dotenv  # noqa: E402
 
@@ -41,11 +42,19 @@ SEEN = DATA / "seen.json"
 _CTX = threading.local()
 
 
-def set_context(env: dict[str, str] | None = None, ids_path: Path | None = None, seen_path: Path | None = None) -> None:
-    """Bind per-request account API keys and paths to the current thread."""
+def set_context(
+    env: dict[str, str] | None = None,
+    ids_path: Path | None = None,
+    seen_path: Path | None = None,
+    filters: dict | None = None,
+    index_dir: Path | None = None,
+) -> None:
+    """Bind per-request account API keys, paths, and saved filters to the current thread."""
     _CTX.env = dict(env) if env is not None else None
     _CTX.ids_path = ids_path
     _CTX.seen_path = seen_path
+    _CTX.filters = normalize_filters(filters) if filters is not None else None
+    _CTX.index_dir = index_dir
 
 
 def get_env(name: str, default: str = "") -> str:
@@ -57,11 +66,49 @@ def get_env(name: str, default: str = "") -> str:
 
 
 def active_ids_path() -> Path:
-    return getattr(_CTX, "ids_path", None) or IDS
+    ctx_p = getattr(_CTX, "ids_path", None)
+    if ctx_p is not None:
+        return ctx_p
+    env_p = os.environ.get("APPLYBOT_IDS_PATH", "").strip()
+    return Path(env_p) if env_p else IDS
 
 
 def active_seen_path() -> Path:
-    return getattr(_CTX, "seen_path", None) or SEEN
+    ctx_p = getattr(_CTX, "seen_path", None)
+    if ctx_p is not None:
+        return ctx_p
+    env_p = os.environ.get("APPLYBOT_SEEN_PATH", "").strip()
+    return Path(env_p) if env_p else SEEN
+
+
+def active_index_dir() -> Path | None:
+    ctx_p = getattr(_CTX, "index_dir", None)
+    if ctx_p is not None:
+        return ctx_p
+    env_p = os.environ.get("APPLYBOT_PROFILE_INDEX", "").strip()
+    return Path(env_p) if env_p else None
+
+
+def active_filters(cfg: dict | None = None) -> dict:
+    """Return thread-bound filters, APPLYBOT_FILTERS_PATH, or defaults merged with sources.yaml."""
+    ctx_f = getattr(_CTX, "filters", None)
+    if ctx_f is not None:
+        return ctx_f
+    env_fp = os.environ.get("APPLYBOT_FILTERS_PATH", "").strip()
+    if env_fp:
+        return load_filters(Path(env_fp))
+    base = dict(DEFAULT_FILTERS)
+    if isinstance(cfg, dict):
+        ages = cfg.get("max_age_days") or {}
+        if "ats" in ages:
+            base["max_age_ats_days"] = int(ages["ats"])
+        if "search" in ages:
+            base["max_age_search_days"] = int(ages["search"])
+        if "max_per_company" in cfg:
+            base["max_per_company"] = int(cfg["max_per_company"])
+        if "shortlist_size" in cfg:
+            base["shortlist_size"] = int(cfg["shortlist_size"])
+    return normalize_filters(base)
 IST = timezone(timedelta(hours=5, minutes=30))
 NOW = datetime.now(timezone.utc)
 TODAY = datetime.now(IST).date().isoformat()
@@ -280,20 +327,30 @@ def ats(board: str):
     raise RuntimeError(f"unknown board type {kind}")
 
 
+def _remote_geo_ok(loc: str | None, *, remote_flag: bool = False, text: str = "") -> bool:
+    return geo_precheck(loc, active_filters(), remote_flag=remote_flag, text=text)
+
+
+def _active_title_re():
+    f = active_filters()
+    terms = [re.escape(t.strip()) for t in (f.get("title_include") or []) if t and t.strip()]
+    return re.compile("(?:" + "|".join(terms) + ")", re.I) if terms else TITLE_OK
+
+
 def weworkremotely():
-    return CAREER_OPS_BOARDS["weworkremotely"](job_fn=job, fetch_fn=fetch, when_fn=when)
+    return CAREER_OPS_BOARDS["weworkremotely"](job_fn=job, fetch_fn=fetch, when_fn=when, geo_fn=_remote_geo_ok)
 
 
 def workingnomads():
-    return CAREER_OPS_BOARDS["workingnomads"](job_fn=job, get_json_fn=get_json, when_fn=when)
+    return CAREER_OPS_BOARDS["workingnomads"](job_fn=job, get_json_fn=get_json, when_fn=when, geo_fn=_remote_geo_ok)
 
 
 def arbeitnow():
-    return CAREER_OPS_BOARDS["arbeitnow"](job_fn=job, get_json_fn=get_json, when_fn=when)
+    return CAREER_OPS_BOARDS["arbeitnow"](job_fn=job, get_json_fn=get_json, when_fn=when, geo_fn=_remote_geo_ok)
 
 
 def hackernews():
-    return CAREER_OPS_BOARDS["hackernews"](job_fn=job, get_json_fn=get_json, when_fn=when, title_ok_re=TITLE_OK)
+    return CAREER_OPS_BOARDS["hackernews"](job_fn=job, get_json_fn=get_json, when_fn=when, title_ok_re=_active_title_re(), geo_fn=_remote_geo_ok)
 
 
 def remotive():
@@ -301,7 +358,7 @@ def remotive():
     return [job("remotive", j["id"], j["company_name"], j["title"], j.get("candidate_required_location"), j["url"],
                 j.get("description"), when(j.get("publication_date")), kind="search",
                 website=j.get("company_url"))
-            for j in d["jobs"] if OPEN_REMOTE.search(j.get("candidate_required_location") or "")]
+            for j in d["jobs"] if _remote_geo_ok(j.get("candidate_required_location") or "", remote_flag=True)]
 
 
 def remoteok():
@@ -309,7 +366,7 @@ def remoteok():
     return [job("remoteok", j["id"], j.get("company"), j.get("position"), j.get("location"), j.get("url"),
                 j.get("description"), when(j.get("date")), j.get("apply_url"), kind="search",
                 website=j.get("company_url"))
-            for j in d if j.get("position") and OPEN_REMOTE.search(j.get("location") or "")]
+            for j in d if j.get("position") and _remote_geo_ok(j.get("location") or "", remote_flag=True)]
 
 
 def himalayas():
@@ -318,7 +375,7 @@ def himalayas():
         d = get_json(f"https://himalayas.app/jobs/api?limit=20&offset={page * 20}")
         for j in d.get("jobs", []):
             places = [p if isinstance(p, str) else p.get("name", "") for p in j.get("locationRestrictions") or []]
-            if places and not any(OPEN_REMOTE.search(p) for p in places):
+            if places and not any(_remote_geo_ok(p, remote_flag=True) for p in places):
                 continue
             out.append(job("himalayas", j.get("guid"), j.get("companyName"), j.get("title"),
                            ", ".join(places) or "Remote, worldwide", j.get("guid") or j.get("applicationLink"),
@@ -331,7 +388,7 @@ def jobicy():
     d = get_json("https://jobicy.com/api/v2/remote-jobs?count=50&tag=product")
     return [job("jobicy", j["id"], j.get("companyName"), j.get("jobTitle"), j.get("jobGeo"), j.get("url"),
                 j.get("jobDescription"), when(j.get("pubDate")), kind="search")
-            for j in d.get("jobs", []) if OPEN_REMOTE.search(j.get("jobGeo") or "")]
+            for j in d.get("jobs", []) if _remote_geo_ok(j.get("jobGeo") or "", remote_flag=True)]
 
 
 def serpapi(cfg: dict, fail):
@@ -466,25 +523,8 @@ def _filter_fresh_jobs(kept: list[dict], existing: list[dict], seen: dict[str, s
 
 
 def passes(j: dict, cfg: dict) -> str | None:
-    """None when the job passes, otherwise the rule that dropped it."""
-    if not (j["company"] and j["title"] and j["link"]):
-        return "incomplete"
-    if not TITLE_OK.search(j["title"]) or TITLE_BLOCK.search(j["title"]):
-        return "title"
-    if j["kind"] == "ats" or j["source"] == "serpapi":
-        if not (INDIA.search(j["location"]) or re.search(r"remote|anywhere", j["location"], re.I)):
-            return "geo"
-        if re.search(r"remote", j["location"], re.I) and re.search(r"\b(us|usa|united states|europe|uk|amer|emea|latam|canada|australia)\b", j["location"], re.I) \
-                and not INDIA.search(j["location"]) and not OPEN_REMOTE.search(j["location"]):
-            return "geo"
-    if j["posted"] and (NOW - j["posted"]).days > cfg["max_age_days"]["ats" if j["kind"] == "ats" else "search"]:
-        return "old"
-    years = [int(m[1]) for m in YEARS.finditer(j["text"])]
-    if years and min(years) >= 4:
-        return "experience"
-    if len(j["text"].split()) < 40:
-        return "no description"
-    return None
+    """None when the job passes saved/account rules, otherwise the rule that dropped it."""
+    return job_matches_filter(j, active_filters(cfg), now=NOW)
 
 
 # ---------------------------------------------------------------- research + screen
@@ -561,12 +601,23 @@ def reply_chance(j: dict, s: dict) -> dict:
 # ---------------------------------------------------------------- notion
 
 def notion(method, path, body=None):
-    token = get_env("NOTION_TOKEN")
+    token = get_env("NOTION_TOKEN").strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
     if not token:
         raise RuntimeError("NOTION_TOKEN is not configured for this account")
     headers = {"Authorization": f"Bearer {token}", "Notion-Version": "2022-06-28"}
     time.sleep(0.34)
-    return get_json(f"https://api.notion.com/v1/{path}", method=method, headers=headers, body=body)
+    try:
+        return get_json(f"https://api.notion.com/v1/{path}", method=method, headers=headers, body=body)
+    except RuntimeError as exc:
+        msg = str(exc)
+        if "HTTP 401" in msg:
+            raise RuntimeError(
+                "Notion HTTP 401: API token is invalid. Open 'API Keys', paste your internal integration token "
+                "(starts with ntn_ or secret_, without 'Bearer '), and share your ApplyBot page with it."
+            ) from exc
+        raise
 
 
 def rt(s):
@@ -704,15 +755,24 @@ def main() -> int:
         print(f"  NEEDS ATTENTION {name}: {error}")
         failures.append((name, source, error))
 
+    flt = active_filters(cfg)
+    enabled_src = {x.lower() for x in (flt.get("enabled_sources") or [])}
+
     jobs, counts = [], {}
     ats_list = _dedup_source_names(list(cfg.get("ats_boards") or []) + list(a.extra_board or []))
     remote_list = _dedup_source_names(list(cfg.get("remote_boards") or []))
-    sources = [(b, lambda b=b: ats(b)) for b in ats_list]
+    sources = [
+        (b, lambda b=b: ats(b))
+        for b in ats_list
+        if not enabled_src or b.split(":", 1)[0].lower() in enabled_src
+    ]
     for n in remote_list:
+        if enabled_src and n.lower() not in enabled_src:
+            continue
         fn = globals().get(n) or CAREER_OPS_BOARDS.get(n)
         if fn:
-            sources.append((n, fn if n in globals() else (lambda fn=fn: fn(job_fn=job, fetch_fn=fetch, get_json_fn=get_json, when_fn=when, title_ok_re=TITLE_OK))))
-    if not a.no_serp:
+            sources.append((n, fn if n in globals() else (lambda fn=fn: fn(job_fn=job, fetch_fn=fetch, get_json_fn=get_json, when_fn=when, title_ok_re=_active_title_re(), geo_fn=_remote_geo_ok))))
+    if not a.no_serp and (not enabled_src or "serpapi" in enabled_src):
         sources += [("serpapi", lambda: serpapi(cfg["serpapi"], fail))]
     for name, fn in sources:
         try:
@@ -726,11 +786,21 @@ def main() -> int:
     kept, dropped = _dedup_fetched_jobs(jobs, cfg)
     print(f"{len(jobs)} fetched, {len(kept)} pass the rules; dropped: {dropped}")
 
-    bank = ProfileBank.load()
-    if kept:
+    idx_dir = active_index_dir()
+    if idx_dir and (idx_dir / "meta.json").is_file():
+        bank = ProfileBank.load(idx_dir)
+    elif (DATA / "profile_index" / "meta.json").is_file():
+        bank = ProfileBank.load()
+    else:
+        bank = None
+    if kept and bank is not None:
         for j, m in zip(kept, bank.match_many([f"{j['title']}. {j['text'][:6000]}" for j in kept])):
             j["fit"], j["top"] = m.fit_percent, [c["id"] for c in m.top[:4]]
-    by_id = {c["id"]: f"- {c['title']}: {c['body'][:350]}" for c in bank.cards}
+        by_id = {c["id"]: f"- {c['title']}: {c['body'][:350]}" for c in bank.cards}
+    else:
+        for j in kept:
+            j["fit"], j["top"] = 50, []
+        by_id = {}
     pref = re.compile(r"associate|apm|analyst|ai |product manager|founder", re.I)
     kept.sort(key=lambda j: j["fit"] + (10 if pref.search(j["title"]) else 0)
               + (5 if j["posted"] and (NOW - j["posted"]).days <= 7 else 0), reverse=True)
@@ -743,7 +813,9 @@ def main() -> int:
     ids = ensure_dbs()
     existing = rows(ids["shortlist"])
     todays = sum(1 for r in existing if ((r["properties"].get("Added") or {}).get("date") or {}).get("start") == TODAY)
-    room = max(0, cfg["shortlist_size"] - todays)
+    shortlist_limit = int(flt.get("shortlist_size") or cfg["shortlist_size"])
+    max_per_co = int(flt.get("max_per_company") or cfg["max_per_company"])
+    room = max(0, shortlist_limit - todays)
     seen_path = active_seen_path()
     seen = json.loads(seen_path.read_text()) if seen_path.exists() else {}
     fresh, per_company = _filter_fresh_jobs(kept, existing, seen)
@@ -755,7 +827,7 @@ def main() -> int:
         c = j["company"].lower()
         if not room or len(screened) >= room + 8 or errors_in_row >= 3:
             break
-        if per_company.get(c, 0) >= cfg["max_per_company"]:
+        if per_company.get(c, 0) >= max_per_co:
             continue
         if c not in news_cache:
             try:
@@ -766,7 +838,7 @@ def main() -> int:
         j["news_links"] = news_cache[c]
         j["news"] = [t for t, _ in news_cache[c]]
         try:
-            j["screen"] = screen(j, [by_id[i] for i in j["top"]], j["news"])
+            j["screen"] = screen(j, [by_id[i] for i in j["top"] if i in by_id], j["news"])
             errors_in_row = 0
         except RuntimeError as e:
             errors_in_row += 1

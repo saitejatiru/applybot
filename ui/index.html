@@ -25,6 +25,7 @@
     <div class="top-actions">
       <span id="user-badge" class="stage-badge hidden"></span>
       <button id="btn-keys" class="btn btn-ghost btn-sm" title="Manage API keys inside your account">API Keys</button>
+      <button id="btn-filters" class="btn btn-ghost btn-sm" title="Configure curated job filters and 8 AM daily fetch trigger">Filters &amp; 8AM</button>
       <button id="btn-profile" class="btn btn-ghost btn-sm" title="Upload your LaTeX (.tex) resume">Resume</button>
       <span id="provider-pill" class="provider-pill"></span>
       <select id="model-select" class="model-select" title="Model used for Step 1 research & Step 2 10-slide PPTX"></select>
@@ -187,6 +188,98 @@
           <button type="submit" class="btn btn-primary">Save Account Keys</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- JOB FILTERS & 8 AM TRIGGER MODAL -->
+  <div id="filters-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card" style="max-width: 820px; max-height: 90vh; overflow-y: auto;">
+      <div class="ideas-header">
+        <div>
+          <h3>Curated Job Filters &amp; 8:00 AM Trigger (<span id="filters-username"></span>)</h3>
+          <div class="muted">Saved per account. Every manual Run Sweep &amp; 8:00 AM daily trigger fetches only matching curated jobs.</div>
+        </div>
+        <button id="btn-close-filters" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+
+      <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:12px;" id="filter-presets-bar"></div>
+
+      <div class="keys-grid" style="grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); margin-bottom: 10px;">
+        <div class="key-row">
+          <label>Work Mode</label>
+          <select id="flt-work-mode">
+            <option value="remote_or_onsite">Remote + Selected Cities (Hybrid/Onsite)</option>
+            <option value="remote_only">Remote Only</option>
+            <option value="hybrid_onsite">Hybrid / Onsite Only (Selected Cities)</option>
+            <option value="any">Any Work Mode</option>
+          </select>
+        </div>
+        <div class="key-row">
+          <label>Experience Range (Years)</label>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <input id="flt-exp-min" type="number" min="0" max="20" style="width:72px;" />
+            <span class="muted">to</span>
+            <input id="flt-exp-max" type="number" min="0" max="25" style="width:72px;" />
+            <span class="muted">yrs</span>
+          </div>
+        </div>
+        <div class="key-row">
+          <label>Shortlist &amp; Company Caps</label>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <input id="flt-shortlist-size" type="number" min="1" max="100" style="width:72px;" title="Max shortlist per sweep" />
+            <span class="muted">jobs · max</span>
+            <input id="flt-max-co" type="number" min="1" max="10" style="width:60px;" title="Max per company" />
+            <span class="muted">/co</span>
+          </div>
+        </div>
+      </div>
+
+      <div style="display:flex; flex-wrap:wrap; gap:14px; margin-bottom:10px; font-size:12px;">
+        <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input id="flt-curated-only" type="checkbox" checked /> Curated Mode (strict filter)</label>
+        <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input id="flt-global-remote" type="checkbox" checked /> Allow Worldwide / Anywhere Remote</label>
+        <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input id="flt-unspec-exp" type="checkbox" checked /> Include postings with unstated years</label>
+        <label style="display:flex; align-items:center; gap:6px; cursor:pointer; font-weight:600;"><input id="flt-sched-8am" type="checkbox" checked /> Daily 8:00 AM IST Auto-Fetch Trigger</label>
+      </div>
+
+      <div class="key-row" style="margin-bottom:8px;">
+        <label>Allowed Cities / Locations (comma-separated) — quick add:</label>
+        <div style="display:flex; flex-wrap:wrap; gap:4px; margin:4px 0;" id="flt-city-chips">
+          <button type="button" class="btn btn-ghost btn-sm flt-chip" data-city="hyderabad">+ Hyderabad</button>
+          <button type="button" class="btn btn-ghost btn-sm flt-chip" data-city="remote">+ Remote</button>
+          <button type="button" class="btn btn-ghost btn-sm flt-chip" data-city="bengaluru">+ Bengaluru</button>
+          <button type="button" class="btn btn-ghost btn-sm flt-chip" data-city="bangalore">+ Bangalore</button>
+          <button type="button" class="btn btn-ghost btn-sm flt-chip" data-city="worldwide">+ Worldwide</button>
+          <button type="button" class="btn btn-ghost btn-sm flt-chip" data-city="india">+ India</button>
+          <button type="button" class="btn btn-ghost btn-sm flt-chip" data-city="mumbai">+ Mumbai</button>
+          <button type="button" class="btn btn-ghost btn-sm flt-chip" data-city="pune">+ Pune</button>
+        </div>
+        <input id="flt-loc-inc" type="text" placeholder="hyderabad, remote, anywhere, worldwide, india" />
+      </div>
+
+      <div class="keys-grid" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); margin-bottom:8px;">
+        <div class="key-row"><label>Target Role Title Keywords (include)</label><textarea id="flt-title-inc" rows="2"></textarea></div>
+        <div class="key-row"><label>Excluded Title Keywords</label><textarea id="flt-title-exc" rows="2"></textarea></div>
+        <div class="key-row"><label>Excluded Locations / Regions</label><textarea id="flt-loc-exc" rows="2"></textarea></div>
+        <div class="key-row"><label>JD Must-Include Keywords (optional)</label><textarea id="flt-desc-inc" rows="2" placeholder="Leave blank for any, e.g. ai, b2b, fintech"></textarea></div>
+      </div>
+
+      <div class="keys-grid" style="grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); margin-bottom:8px;">
+        <div class="key-row"><label>JD Exclude Keywords (optional)</label><input id="flt-desc-exc" type="text" placeholder="crypto, gambling, unpaid..." /></div>
+        <div class="key-row"><label>Freshness Max Age (ATS / Remote days)</label><div style="display:flex; gap:6px;"><input id="flt-age-ats" type="number" min="1" max="180" style="width:75px;" /><input id="flt-age-search" type="number" min="1" max="180" style="width:75px;" /><input id="flt-min-words" type="number" min="0" max="500" style="width:75px;" title="Min JD words" /></div></div>
+      </div>
+
+      <div class="key-row" style="margin-bottom:10px;">
+        <label>Enabled Job Sources</label>
+        <div id="flt-sources-box" style="display:flex; flex-wrap:wrap; gap:10px; font-size:12px; margin-top:4px;"></div>
+      </div>
+
+      <div class="muted" id="flt-sched-note" style="font-size:12px; margin-bottom:10px;">
+        Trigger runs daily at 08:00 AM IST (<code>30 2 * * *</code> via GitHub Actions, Vercel Cron <code>/api/cron/daily-fetch</code>, and local UI server).
+      </div>
+      <div class="packet-actions" style="justify-content: flex-end; gap:8px;">
+        <button id="btn-save-filters" class="btn">Save Filter</button>
+        <button id="btn-save-and-sweep" class="btn btn-primary">Save &amp; Run Curated Sweep</button>
+      </div>
     </div>
   </div>
 

@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -26,6 +27,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).parent))
 import auth_store as auth  # noqa: E402
+import job_filters as jf  # noqa: E402
 import packet as pkt  # noqa: E402
 import pitch_builder as pb  # noqa: E402
 import sweep as s  # noqa: E402
@@ -68,6 +70,7 @@ PACKET_FILES = ("deck.pptx", "outreach.md", "deck_spec.json", "result.json", "de
 SESSION_COOKIE = "applybot_session"
 VAULT_COOKIE = "applybot_vault"
 PROFILE_COOKIE = "applybot_prof"
+FILTERS_COOKIE = "applybot_filters"
 NOTION_PROFILE_TITLE = "ApplyBot Account Profile"
 
 _SCHEMA_LOCK = threading.Lock()
@@ -691,6 +694,8 @@ def get_full_state(username: str | None = None) -> dict:
         local_runs.reverse()
 
     profile = pb.get_candidate_profile(_active_profile_dir(), username=username or "")
+    ws = _ws()
+    filters = jf.load_filters(ws["filters_json"] if ws else None)
     acc = auth.get_account(username) if username else None
     keys_masked = auth.mask_keys((acc or {}).get("keys") or {}) if acc else {}
 
@@ -698,6 +703,9 @@ def get_full_state(username: str | None = None) -> dict:
         "username": username,
         "candidate_name": profile["name"],
         "profile_meta": profile.get("meta") or {},
+        "filters": filters,
+        "filter_presets": {k: {"label": v["label"], "filters": v["filters"]} for k, v in jf.FILTER_PRESETS.items()},
+        "all_sources": list(jf.ALL_SOURCE_GROUPS),
         "shortlist": shortlist,
         "tracker": tracker,
         "attention": attention,
@@ -764,7 +772,11 @@ def update_attention_done(page_id: str, done: bool) -> dict:
     return parse_attention_row(page)
 
 
-def start_background_task(task: str, account_keys: dict[str, str] | None = None) -> dict:
+def start_background_task(
+    task: str,
+    account_keys: dict[str, str] | None = None,
+    workspace: dict[str, Path] | None = None,
+) -> dict:
     """Trigger scripts/sweep.py --no-serp or scripts/radar.py in the background."""
     if task not in ("sweep", "radar"):
         raise ValueError(f"Unknown task: {task}")
@@ -784,6 +796,11 @@ def start_background_task(task: str, account_keys: dict[str, str] | None = None)
     if task == "sweep":
         cmd.append("--no-serp")
     proc_env = {**os.environ, **{k: v for k, v in (account_keys or {}).items() if v}}
+    if workspace:
+        proc_env["APPLYBOT_IDS_PATH"] = str(workspace["notion_ids"])
+        proc_env["APPLYBOT_SEEN_PATH"] = str(workspace["seen"])
+        proc_env["APPLYBOT_FILTERS_PATH"] = str(workspace["filters_json"])
+        proc_env["APPLYBOT_PROFILE_INDEX"] = str(workspace["profile_index"])
 
     def _worker():
         try:
@@ -805,10 +822,24 @@ def start_background_task(task: str, account_keys: dict[str, str] | None = None)
     return dict(_RUN_STATE)
 
 
+def _apply_restored_filters(username: str, raw_filters: dict | None) -> None:
+    if not isinstance(raw_filters, dict):
+        return
+    ws = auth.workspace_paths(username)
+    fpath = ws["filters_json"]
+    cur = jf.load_filters(fpath) if fpath.is_file() else {}
+    cur_ts = int(cur.get("updated_at") or 0)
+    inc_ts = int(raw_filters.get("updated_at") or 0)
+    if not fpath.is_file() or inc_ts > cur_ts:
+        jf.save_filters(fpath, raw_filters)
+
+
 def _apply_restored_profile(username: str, data: dict | None) -> None:
-    """Restore an account's workspace profile when cookie or Notion backup is newer."""
+    """Restore an account's workspace profile (and filters) when cookie or Notion backup is newer."""
     if not isinstance(data, dict):
         return
+    if isinstance(data.get("fl"), dict):
+        _apply_restored_filters(username, data["fl"])
     ws = auth.workspace_paths(username)
     pdir = ws["profile_dir"]
     pdir.mkdir(parents=True, exist_ok=True)
@@ -851,14 +882,16 @@ def _find_notion_profile_page() -> str | None:
 
 
 def _sync_profile_to_notion(username: str) -> None:
-    """Persist per-account LaTeX & metadata inside the account's own Notion workspace."""
+    """Persist per-account LaTeX, metadata & saved filters inside the account's own Notion workspace."""
     if not s.get_env("NOTION_TOKEN") or not username:
         return
     try:
         ids = ensure_ui_schema()
-        pdir = auth.workspace_paths(username)["profile_dir"]
+        ws = auth.workspace_paths(username)
+        pdir = ws["profile_dir"]
         prof = pb.get_candidate_profile(pdir, username=username)
-        if prof["is_sample"]:
+        saved_filters = jf.load_filters(ws["filters_json"]) if ws["filters_json"].is_file() else None
+        if prof["is_sample"] and saved_filters is None:
             return
         payload = json.dumps({
             "u": username,
@@ -866,6 +899,7 @@ def _sync_profile_to_notion(username: str) -> None:
             "m": prof.get("meta") or {},
             "tx": prof.get("latex") or "",
             "cm": prof.get("text") or "",
+            **({"fl": saved_filters} if saved_filters is not None else {}),
         }, ensure_ascii=False)
         chunks = [payload[i:i + 1800] for i in range(0, min(len(payload), 1800 * 30), 1800)]
         blocks = [{"object": "block", "type": "code", "code": {"language": "json", "rich_text": [{"type": "text", "text": {"content": ch}}]}} for ch in chunks]
@@ -967,6 +1001,7 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
         sess = c.get(SESSION_COOKIE)
         vault = c.get(VAULT_COOKIE)
         prof_c = c.get(PROFILE_COOKIE)
+        flt_c = c.get(FILTERS_COOKIE)
         username = auth.verify_session(sess.value if sess else None)
         if not username:
             return None
@@ -977,7 +1012,23 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
             prof_data = auth.decrypt_profile_vault(prof_c.value, expected_username=username)
             if prof_data:
                 _apply_restored_profile(username, prof_data)
+        if acc and flt_c:
+            flt_data = auth.decrypt_filters_vault(flt_c.value, expected_username=username)
+            if flt_data:
+                _apply_restored_filters(username, flt_data)
         return acc
+
+    def _filters_cookie_header(self, username: str | None) -> list[tuple[str, str]]:
+        sec = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+        if not username:
+            return [("Set-Cookie", f"{FILTERS_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}")]
+        fpath = auth.workspace_paths(username)["filters_json"]
+        if not fpath.is_file():
+            return []
+        ftok = auth.encrypt_filters_vault(username, jf.load_filters(fpath))
+        if not ftok:
+            return []
+        return [("Set-Cookie", f"{FILTERS_COOKIE}={ftok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.SESSION_TTL_SECONDS}{sec}")]
 
     def _profile_cookie_header(self, username: str | None) -> list[tuple[str, str]]:
         sec = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
@@ -1003,11 +1054,13 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
             ]
             if include_profile:
                 hdrs += self._profile_cookie_header(acc["username"])
+                hdrs += self._filters_cookie_header(acc["username"])
             return hdrs
         return [
             ("Set-Cookie", f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
             ("Set-Cookie", f"{VAULT_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
             ("Set-Cookie", f"{PROFILE_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
+            ("Set-Cookie", f"{FILTERS_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
         ]
 
     def _bind_account(self, acc: dict) -> None:
@@ -1016,7 +1069,14 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
         ws["profile_dir"].mkdir(parents=True, exist_ok=True)
         _WS_CTX.paths = ws
         _WS_CTX.username = acc["username"]
-        s.set_context(env=acc.get("keys") or {}, ids_path=ws["notion_ids"], seen_path=ws["seen"])
+        flt = jf.load_filters(ws["filters_json"])
+        s.set_context(
+            env=acc.get("keys") or {},
+            ids_path=ws["notion_ids"],
+            seen_path=ws["seen"],
+            filters=flt,
+            index_dir=ws["profile_index"],
+        )
 
     def _unbind_account(self) -> None:
         _WS_CTX.paths = None
@@ -1030,6 +1090,16 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
         try:
             if not path.startswith("/api/"):
                 self._serve_static(path)
+                return
+            if path == "/api/cron/daily-fetch":
+                cron_secret = os.environ.get("CRON_SECRET", "").strip()
+                auth_hdr = self.headers.get("Authorization", "").strip()
+                is_vercel_cron = bool(self.headers.get("x-vercel-cron"))
+                if cron_secret and auth_hdr != f"Bearer {cron_secret}" and not is_vercel_cron:
+                    self._send_json(401, {"error": "Invalid cron authorization"})
+                    return
+                results = run_scheduled_daily_fetch(force=qs.get("force", ["0"])[0] == "1")
+                self._send_json(200, {"ok": True, "trigger": "08:00 IST daily", "accounts": results})
                 return
             acc = self._current_user()
             if path == "/api/auth/me":
@@ -1055,6 +1125,14 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                 elif path == "/api/profile":
                     _maybe_restore_profile_from_notion(acc["username"])
                     self._send_json(200, pb.get_candidate_profile(_active_profile_dir(), username=acc["username"]))
+                elif path == "/api/filters":
+                    ws = _ws()
+                    self._send_json(200, {
+                        "filters": jf.load_filters(ws["filters_json"] if ws else None),
+                        "presets": jf.FILTER_PRESETS,
+                        "all_sources": list(jf.ALL_SOURCE_GROUPS),
+                        "work_modes": list(jf.WORK_MODES),
+                    })
                 elif path == "/api/run/status":
                     self._send_json(200, dict(_RUN_STATE))
                 elif m := re.fullmatch(r"/api/jobs/([^/]+)/packet/([^/]+)", path):
@@ -1151,6 +1229,13 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                             pass
                     _sync_profile_to_notion(acc["username"])
                     self._send_json(200, saved, self._profile_cookie_header(acc["username"]))
+                elif path == "/api/filters":
+                    ws = _ws()
+                    raw_f = body.get("filters") if isinstance(body.get("filters"), dict) else body
+                    raw_f["updated_at"] = int(time.time())
+                    saved_f = jf.save_filters(ws["filters_json"], raw_f)
+                    _sync_profile_to_notion(acc["username"])
+                    self._send_json(200, {"filters": saved_f}, self._filters_cookie_header(acc["username"]))
                 elif m := re.fullmatch(r"/api/jobs/([^/]+)/stage", path):
                     res = update_job_stage(
                         m.group(1),
@@ -1190,7 +1275,13 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                 elif path == "/api/tracker":
                     self._send_json(200, create_tracker_entry(body))
                 elif path == "/api/run":
-                    self._send_json(202, start_background_task(body.get("task", ""), account_keys=acc.get("keys") or {}))
+                    task = body.get("task", "")
+                    ws = _ws()
+                    if os.environ.get("VERCEL"):
+                        res = run_task_sync(task, account_keys=acc.get("keys") or {}, workspace=ws)
+                        self._send_json(200, res)
+                    else:
+                        self._send_json(202, start_background_task(task, account_keys=acc.get("keys") or {}, workspace=ws))
                 else:
                     self._send_json(404, {"error": "Not found"})
             finally:
@@ -1226,6 +1317,84 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
 
 
+def run_task_sync(
+    task: str,
+    account_keys: dict[str, str] | None = None,
+    workspace: dict[str, Path] | None = None,
+) -> dict:
+    """Run sweep or radar synchronously (used by Vercel cron/serverless where threads freeze)."""
+    if task not in ("sweep", "radar"):
+        raise ValueError(f"Unknown task: {task}")
+    cmd = [sys.executable, str(ROOT / "scripts" / f"{task}.py")]
+    if task == "sweep":
+        cmd.append("--no-serp")
+    proc_env = {**os.environ, **{k: v for k, v in (account_keys or {}).items() if v}}
+    if workspace:
+        proc_env["APPLYBOT_IDS_PATH"] = str(workspace["notion_ids"])
+        proc_env["APPLYBOT_SEEN_PATH"] = str(workspace["seen"])
+        proc_env["APPLYBOT_FILTERS_PATH"] = str(workspace["filters_json"])
+        proc_env["APPLYBOT_PROFILE_INDEX"] = str(workspace["profile_index"])
+    proc = subprocess.run(cmd, cwd=str(ROOT), env=proc_env, capture_output=True, text=True, timeout=55)
+    out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else ""))[-4000:]
+    with _RUN_LOCK:
+        _RUN_STATE.update({
+            "running": False,
+            "task": task,
+            "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "exit_code": proc.returncode,
+            "output": out,
+        })
+    return dict(_RUN_STATE)
+
+
+def run_scheduled_daily_fetch(*, force: bool = False) -> list[dict]:
+    """Run the 8:00 AM curated sweep for accounts with 8 AM trigger + keys configured."""
+    today_ist = datetime.now(s.IST).date().isoformat()
+    results: list[dict] = []
+    for uname in auth.list_accounts():
+        acc = auth.get_account(uname)
+        if not acc:
+            continue
+        keys = dict(acc.get("keys") or {})
+        if not keys.get("NOTION_TOKEN") and os.environ.get("NOTION_TOKEN"):
+            keys["NOTION_TOKEN"] = os.environ["NOTION_TOKEN"]
+        if not keys.get("GROQ_API_KEY") and os.environ.get("GROQ_API_KEY"):
+            keys["GROQ_API_KEY"] = os.environ["GROQ_API_KEY"]
+        if not (keys.get("NOTION_TOKEN") and keys.get("GROQ_API_KEY")):
+            continue
+        ws = auth.workspace_paths(uname)
+        flt = jf.load_filters(ws["filters_json"])
+        if not flt.get("schedule_8am_enabled", True):
+            continue
+        if not force and flt.get("last_scheduled_run_date") == today_ist:
+            continue
+        flt["last_scheduled_run_date"] = today_ist
+        jf.save_filters(ws["filters_json"], flt)
+        res = run_task_sync("sweep", account_keys=keys, workspace=ws)
+        results.append({"username": uname, "exit_code": res.get("exit_code"), "finished_at": res.get("finished_at")})
+    return results
+
+
+def _start_8am_scheduler() -> None:
+    """In long-lived local server mode, check every 45s and fire once at 08:00 IST."""
+    def _loop():
+        while True:
+            try:
+                now_ist = datetime.now(s.IST)
+                if now_ist.hour == 8:
+                    with _RUN_LOCK:
+                        busy = _RUN_STATE["running"]
+                    if not busy:
+                        ran = run_scheduled_daily_fetch(force=False)
+                        if ran:
+                            sys.stderr.write(f"[ui] 08:00 AM IST scheduled fetch completed: {ran}\n")
+            except Exception as exc:
+                sys.stderr.write(f"[ui] 08:00 AM scheduler error: {type(exc).__name__}: {exc}\n")
+            time.sleep(45)
+
+    threading.Thread(target=_loop, daemon=True).start()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run the ApplyBot local Web UI")
     ap.add_argument("--host", default="127.0.0.1")
@@ -1235,8 +1404,9 @@ def main() -> int:
     created = auth.ensure_default_accounts()
     if created:
         print(f"Seeded starter accounts: {', '.join(created)}", flush=True)
+    _start_8am_scheduler()
     server = ThreadingHTTPServer((a.host, a.port), ApplyBotUIHandler)
-    print(f"ApplyBot UI running at http://{a.host}:{a.port}", flush=True)
+    print(f"ApplyBot UI running at http://{a.host}:{a.port} (08:00 AM IST daily trigger enabled)", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -1,13 +1,12 @@
 name: sweep
 
-# S4 sweep at 07:00, 11:00, 15:00, 19:00 IST. SerpApi runs only at 07:00 (its free quota is 250 a month).
+# S4 sweep at 08:00 AM IST daily (+ afternoon/evening checks) and radar at 09:00 IST. SerpApi runs at 08:00 IST.
 on:
   schedule:
-    - cron: "30 1 * * *"    # 07:00 IST
-    - cron: "30 5 * * *"    # 11:00 IST
+    - cron: "30 2 * * *"    # 08:00 IST (primary daily trigger)
     - cron: "30 9 * * *"    # 15:00 IST
     - cron: "30 13 * * *"   # 19:00 IST
-    - cron: "30 3 * * *"    # 09:00 IST: radar (S7) runs after the sweep
+    - cron: "30 3 * * *"    # 09:00 IST: radar (S7) runs after the morning sweep
   workflow_dispatch:
     inputs:
       no_serp:
@@ -66,7 +65,7 @@ jobs:
             exit 0
           fi
           EXTRA=""
-          if [ "$SCHED" = "true" ] && [ "$H" != "07" ]; then EXTRA="--no-serp"; fi
+          if [ "$SCHED" = "true" ] && [ "$H" != "08" ]; then EXTRA="--no-serp"; fi
           if [ "${{ inputs.no_serp }}" = "true" ]; then EXTRA="--no-serp"; fi
           python scripts/sweep.py $EXTRA
           if [ "${{ inputs.radar }}" = "true" ]; then python scripts/radar.py; fi
