@@ -18,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -32,7 +33,10 @@ from career_ops_sources import (  # noqa: E402
     strip_tracking_params,
 )
 from job_filters import DEFAULT_FILTERS, geo_precheck, job_matches_filter, load_filters, normalize_filters  # noqa: E402
-from profile_bank import ProfileBank  # noqa: E402
+try:
+    from profile_bank import ProfileBank  # noqa: E402
+except Exception:
+    ProfileBank = None  # type: ignore
 from smoke import load_dotenv  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -90,13 +94,20 @@ def active_index_dir() -> Path | None:
 
 
 def active_filters(cfg: dict | None = None) -> dict:
-    """Return thread-bound filters, APPLYBOT_FILTERS_PATH, or defaults merged with sources.yaml."""
+    """Return thread-bound filters, cached APPLYBOT_FILTERS_PATH, or defaults merged with sources.yaml."""
     ctx_f = getattr(_CTX, "filters", None)
     if ctx_f is not None:
         return ctx_f
     env_fp = os.environ.get("APPLYBOT_FILTERS_PATH", "").strip()
     if env_fp:
-        return load_filters(Path(env_fp))
+        p = Path(env_fp)
+        mtime = p.stat().st_mtime if p.is_file() else -1
+        cached = getattr(_CTX, "cached_filters_pair", None)
+        if cached and cached[0] == (env_fp, mtime):
+            return cached[1]
+        loaded = load_filters(p)
+        _CTX.cached_filters_pair = ((env_fp, mtime), loaded)
+        return loaded
     base = dict(DEFAULT_FILTERS)
     if isinstance(cfg, dict):
         ages = cfg.get("max_age_days") or {}
@@ -370,9 +381,11 @@ def remoteok():
 
 
 def himalayas():
+    pages = []
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        pages = list(ex.map(lambda p: get_json(f"https://himalayas.app/jobs/api?limit=20&offset={p * 20}"), range(6)))
     out = []
-    for page in range(15):
-        d = get_json(f"https://himalayas.app/jobs/api?limit=20&offset={page * 20}")
+    for d in pages:
         for j in d.get("jobs", []):
             places = [p if isinstance(p, str) else p.get("name", "") for p in j.get("locationRestrictions") or []]
             if places and not any(_remote_geo_ok(p, remote_flag=True) for p in places):
@@ -774,25 +787,38 @@ def main() -> int:
             sources.append((n, fn if n in globals() else (lambda fn=fn: fn(job_fn=job, fetch_fn=fetch, get_json_fn=get_json, when_fn=when, title_ok_re=_active_title_re(), geo_fn=_remote_geo_ok))))
     if not a.no_serp and (not enabled_src or "serpapi" in enabled_src):
         sources += [("serpapi", lambda: serpapi(cfg["serpapi"], fail))]
-    for name, fn in sources:
+    def _fetch_one(item):
+        name, fn = item
         try:
-            got = fn()
+            return name, fn(), None
+        except Exception as e:
+            return name, [], f"{type(e).__name__}: {e}"
+
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        results = list(ex.map(_fetch_one, sources))
+    for name, got, err in results:
+        if err:
+            fail(f"Source failed: {name}", name, err)
+        else:
             counts[name] = len(got)
             jobs += got
-        except Exception as e:
-            fail(f"Source failed: {name}", name, f"{type(e).__name__}: {e}")
     print("fetched:", counts)
 
     kept, dropped = _dedup_fetched_jobs(jobs, cfg)
     print(f"{len(jobs)} fetched, {len(kept)} pass the rules; dropped: {dropped}")
 
-    idx_dir = active_index_dir()
-    if idx_dir and (idx_dir / "meta.json").is_file():
-        bank = ProfileBank.load(idx_dir)
-    elif (DATA / "profile_index" / "meta.json").is_file():
-        bank = ProfileBank.load()
-    else:
-        bank = None
+    bank = None
+    use_embeddings = (ProfileBank is not None) and (not os.environ.get("VERCEL")) and (os.environ.get("APPLYBOT_FAST_SWEEP") != "1")
+    if use_embeddings:
+        idx_dir = active_index_dir()
+        try:
+            if idx_dir and (idx_dir / "meta.json").is_file():
+                bank = ProfileBank.load(idx_dir)
+            elif (DATA / "profile_index" / "meta.json").is_file():
+                bank = ProfileBank.load()
+        except Exception as exc:
+            print(f"ProfileBank skipped: {type(exc).__name__}: {exc}")
+            bank = None
     if kept and bank is not None:
         for j, m in zip(kept, bank.match_many([f"{j['title']}. {j['text'][:6000]}" for j in kept])):
             j["fit"], j["top"] = m.fit_percent, [c["id"] for c in m.top[:4]]
@@ -879,7 +905,9 @@ def main() -> int:
                 "Name": {"title": [{"text": {"content": name[:200]}}]}, "Source": rt(source), "Error": rt(error),
                 "When": {"date": {"start": stamp}}}})
             events.append(("needs_attention_added", source, 1))
-    with (DATA / "runs.jsonl").open("a") as f:
+    runs_path = Path(os.environ.get("APPLYBOT_RUNS_PATH") or (DATA / "runs.jsonl"))
+    runs_path.parent.mkdir(parents=True, exist_ok=True)
+    with runs_path.open("a") as f:
         for event, ref, count in events:
             f.write(json.dumps({"ts": stamp, "event": event, "ref": ref, "count": count}) + "\n")
     for event, ref, count in events:

@@ -5,6 +5,7 @@ import json
 import re
 from copy import deepcopy
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +106,9 @@ DEFAULT_FILTERS: dict[str, Any] = {
         "usa only",
         "u.s. only",
         "united states",
+        "remote - us",
+        "remote, us",
+        "us remote",
         "europe",
         "emea",
         "amer",
@@ -225,7 +229,7 @@ def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
 def normalize_filters(raw: dict | None = None) -> dict[str, Any]:
     """Normalize and validate an account filter config against DEFAULT_FILTERS."""
     src = raw if isinstance(raw, dict) else {}
-    out = deepcopy(DEFAULT_FILTERS)
+    out = {k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULT_FILTERS.items()}
 
     out["curated_only"] = bool(src.get("curated_only", out["curated_only"]))
     wm = str(src.get("work_mode") or out["work_mode"]).strip().lower()
@@ -274,7 +278,8 @@ def save_filters(path: Path, raw: dict | None) -> dict[str, Any]:
     return normalized
 
 
-def _compile_terms(terms: list[str]) -> re.Pattern | None:
+@lru_cache(maxsize=256)
+def _compile_terms_cached(terms: tuple[str, ...]) -> re.Pattern | None:
     cleaned = [t.strip() for t in terms if t and t.strip()]
     if not cleaned:
         return None
@@ -286,6 +291,12 @@ def _compile_terms(terms: list[str]) -> re.Pattern | None:
         else:
             parts.append(esc)
     return re.compile("(?:" + "|".join(parts) + ")", re.I)
+
+
+def _compile_terms(terms: list[str] | tuple[str, ...]) -> re.Pattern | None:
+    if not terms:
+        return None
+    return _compile_terms_cached(tuple(terms))
 
 
 def geo_precheck(location: str | None, f: dict[str, Any] | None = None, *, remote_flag: bool = False, text: str = "") -> bool:

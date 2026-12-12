@@ -983,6 +983,12 @@ async function syncAll() {
     state.attention = data.attention || [];
     state.runs = data.runs || [];
     state.local_runs = data.local_runs || [];
+    state.lastRunOutput = (data.run_status && data.run_status.output) || '';
+    const logEl = $('#last-run-log');
+    if (logEl) {
+      logEl.textContent = state.lastRunOutput;
+      logEl.classList.toggle('hidden', !state.lastRunOutput);
+    }
     renderTopControls(data);
     updateCounts();
     renderJobList();
@@ -1047,16 +1053,45 @@ function updateRunBanner(status) {
   return true;
 }
 
+function _extractRunError(st) {
+  const lines = String(st?.output || '').trim().split('\n').map((s) => s.trim()).filter(Boolean);
+  return lines.length ? lines[lines.length - 1].slice(0, 180) : '';
+}
+
 async function triggerRun(task) {
   try {
     const status = await api('/api/run', { method: 'POST', body: JSON.stringify({ task }) });
-    updateRunBanner(status);
+    if (!updateRunBanner(status)) {
+      if (status.output) {
+        const logEl = $('#last-run-log');
+        if (logEl) { logEl.textContent = status.output; logEl.classList.remove('hidden'); }
+      }
+      const errDetail = _extractRunError(status);
+      toast(
+        status.exit_code === 0
+          ? `${task} finished — syncing Notion`
+          : `${task} failed (exit ${status.exit_code})${errDetail ? `: ${errDetail}` : ''}`,
+        status.exit_code !== 0,
+      );
+      syncAll();
+      return;
+    }
     toast(`Started ${task} in background`);
     const timer = setInterval(async () => {
       const st = await api('/api/run/status');
       if (!updateRunBanner(st)) {
         clearInterval(timer);
-        toast(st.exit_code === 0 ? `${task} finished — syncing Notion` : `${task} failed (exit ${st.exit_code})`, st.exit_code !== 0);
+        if (st.output) {
+          const logEl = $('#last-run-log');
+          if (logEl) { logEl.textContent = st.output; logEl.classList.remove('hidden'); }
+        }
+        const errDetail = _extractRunError(st);
+        toast(
+          st.exit_code === 0
+            ? `${task} finished — syncing Notion`
+            : `${task} failed (exit ${st.exit_code})${errDetail ? `: ${errDetail}` : ''}`,
+          st.exit_code !== 0,
+        );
         syncAll();
       }
     }, 3000);

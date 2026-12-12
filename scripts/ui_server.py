@@ -772,6 +772,20 @@ def update_attention_done(page_id: str, done: bool) -> dict:
     return parse_attention_row(page)
 
 
+def _build_task_env(account_keys: dict[str, str] | None, workspace: dict[str, Path] | None) -> dict[str, str]:
+    proc_env = {**os.environ, **{k: v for k, v in (account_keys or {}).items() if v}}
+    cur_pp = proc_env.get("PYTHONPATH", "")
+    extra_pp = os.pathsep.join(p for p in sys.path if p)
+    proc_env["PYTHONPATH"] = f"{extra_pp}{os.pathsep}{cur_pp}" if cur_pp else extra_pp
+    if workspace:
+        proc_env["APPLYBOT_IDS_PATH"] = str(workspace["notion_ids"])
+        proc_env["APPLYBOT_SEEN_PATH"] = str(workspace["seen"])
+        proc_env["APPLYBOT_FILTERS_PATH"] = str(workspace["filters_json"])
+        proc_env["APPLYBOT_PROFILE_INDEX"] = str(workspace["profile_index"])
+        proc_env["APPLYBOT_RUNS_PATH"] = str(workspace["runs_jsonl"])
+    return proc_env
+
+
 def start_background_task(
     task: str,
     account_keys: dict[str, str] | None = None,
@@ -795,12 +809,7 @@ def start_background_task(
     cmd = [sys.executable, str(ROOT / "scripts" / f"{task}.py")]
     if task == "sweep":
         cmd.append("--no-serp")
-    proc_env = {**os.environ, **{k: v for k, v in (account_keys or {}).items() if v}}
-    if workspace:
-        proc_env["APPLYBOT_IDS_PATH"] = str(workspace["notion_ids"])
-        proc_env["APPLYBOT_SEEN_PATH"] = str(workspace["seen"])
-        proc_env["APPLYBOT_FILTERS_PATH"] = str(workspace["filters_json"])
-        proc_env["APPLYBOT_PROFILE_INDEX"] = str(workspace["profile_index"])
+    proc_env = _build_task_env(account_keys, workspace)
 
     def _worker():
         try:
@@ -1328,20 +1337,24 @@ def run_task_sync(
     cmd = [sys.executable, str(ROOT / "scripts" / f"{task}.py")]
     if task == "sweep":
         cmd.append("--no-serp")
-    proc_env = {**os.environ, **{k: v for k, v in (account_keys or {}).items() if v}}
-    if workspace:
-        proc_env["APPLYBOT_IDS_PATH"] = str(workspace["notion_ids"])
-        proc_env["APPLYBOT_SEEN_PATH"] = str(workspace["seen"])
-        proc_env["APPLYBOT_FILTERS_PATH"] = str(workspace["filters_json"])
-        proc_env["APPLYBOT_PROFILE_INDEX"] = str(workspace["profile_index"])
-    proc = subprocess.run(cmd, cwd=str(ROOT), env=proc_env, capture_output=True, text=True, timeout=55)
-    out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else ""))[-4000:]
+    proc_env = _build_task_env(account_keys, workspace)
+    try:
+        proc = subprocess.run(cmd, cwd=str(ROOT), env=proc_env, capture_output=True, text=True, timeout=55)
+        out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()[-4000:]
+        code = proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        partial = (exc.stdout or "") + ("\n" + exc.stderr if exc.stderr else "")
+        out = f"Timed out after 55s while running {task}.\n{partial}"[-4000:]
+        code = 1
+    except Exception as exc:
+        out = f"Error running {task}: {type(exc).__name__}: {exc}"[-4000:]
+        code = 1
     with _RUN_LOCK:
         _RUN_STATE.update({
             "running": False,
             "task": task,
             "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "exit_code": proc.returncode,
+            "exit_code": code,
             "output": out,
         })
     return dict(_RUN_STATE)
