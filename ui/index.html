@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ApplyBot — Shortlist &amp; Ideas Workspace</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">A</div>
+      <div>
+        <div class="brand-title">ApplyBot</div>
+        <div class="brand-sub">Notion-synced shortlist &amp; 5-idea studio</div>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="pipeline">Pipeline <span class="count" id="tab-count-pipeline">0</span></button>
+      <button class="tab" data-tab="tracker">Outreach Tracker <span class="count" id="tab-count-tracker">0</span></button>
+      <button class="tab" data-tab="ops">Attention &amp; Runs <span class="count" id="tab-count-ops">0</span></button>
+    </nav>
+
+    <div class="top-actions">
+      <span id="user-badge" class="stage-badge hidden"></span>
+      <button id="btn-keys" class="btn btn-ghost btn-sm" title="Manage API keys inside your account">API Keys</button>
+      <button id="btn-profile" class="btn btn-ghost btn-sm" title="Upload your LaTeX (.tex) resume">Resume</button>
+      <span id="provider-pill" class="provider-pill"></span>
+      <select id="model-select" class="model-select" title="Model used for Step 1 research & Step 2 10-slide PPTX"></select>
+      <span id="run-banner" class="run-pill hidden"></span>
+      <button id="btn-run-sweep" class="btn btn-ghost" title="Fetch ATS/remote jobs and screen via Groq">Run Sweep</button>
+      <button id="btn-run-radar" class="btn btn-ghost" title="Check dream-list company headlines">Run Radar</button>
+      <button id="btn-refresh" class="btn btn-primary">Sync Notion</button>
+      <button id="btn-logout" class="btn btn-ghost btn-sm hidden">Logout</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <!-- PIPELINE TAB -->
+    <section id="view-pipeline" class="view active">
+      <div class="toolbar">
+        <div class="stage-pills" id="stage-pills">
+          <button class="pill active" data-stage="ALL">All <span id="cnt-ALL">0</span></button>
+          <button class="pill" data-stage="Inbox">Inbox <span id="cnt-Inbox">0</span></button>
+          <button class="pill" data-stage="Shortlisted">Shortlisted <span id="cnt-Shortlisted">0</span></button>
+          <button class="pill" data-stage="Finalized">Finalized <span id="cnt-Finalized">0</span></button>
+          <button class="pill" data-stage="Skipped">Skipped <span id="cnt-Skipped">0</span></button>
+        </div>
+
+        <div class="filters">
+          <input id="search-input" type="search" placeholder="Search company, role, location..." />
+          <select id="band-filter">
+            <option value="ALL">All bands</option>
+            <option value="High">High band</option>
+            <option value="Medium">Medium band</option>
+            <option value="Low">Low band</option>
+          </select>
+          <select id="sort-select">
+            <option value="reply">Sort: Reply chance</option>
+            <option value="fit">Sort: Fit %</option>
+            <option value="added">Sort: Recently added</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="split">
+        <aside class="job-list" id="job-list">
+          <div class="empty-state">Loading jobs from Notion...</div>
+        </aside>
+
+        <section class="job-detail" id="job-detail">
+          <div class="empty-detail">
+            <h3>Select a job to inspect</h3>
+            <p>Shortlist a role to sync it with Notion and automatically generate 5 tailored product &amp; outreach ideas.</p>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- TRACKER TAB -->
+    <section id="view-tracker" class="view">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Outreach Tracker</h2>
+            <p class="muted">Synced with Notion <code>ApplyBot Tracker</code> (and read-only Gmail watcher).</p>
+          </div>
+        </div>
+        <form id="tracker-form" class="tracker-form">
+          <input name="name" type="text" placeholder="Contact or Role name *" required />
+          <input name="company" type="text" placeholder="Company *" required />
+          <input name="email" type="email" placeholder="Email address" />
+          <select name="status">
+            <option value="To send">To send</option>
+            <option value="Sent">Sent</option>
+            <option value="Replied">Replied</option>
+            <option value="Bounced">Bounced</option>
+          </select>
+          <button type="submit" class="btn btn-primary">Add to Tracker</button>
+        </form>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Company</th>
+                <th>Email</th>
+                <th>Status</th>
+                <th>Sent at</th>
+                <th>Reply at</th>
+              </tr>
+            </thead>
+            <tbody id="tracker-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ATTENTION & RUNS TAB -->
+    <section id="view-ops" class="view">
+      <div class="ops-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Needs Attention</h2>
+              <p class="muted">Synced with Notion <code>ApplyBot Needs attention</code>.</p>
+            </div>
+          </div>
+          <div id="attention-list" class="ops-list"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Recent Runs</h2>
+              <p class="muted">From Notion <code>ApplyBot Runs</code> &amp; <code>data/runs.jsonl</code>.</p>
+            </div>
+          </div>
+          <div id="runs-list" class="ops-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- LOGIN / CREATE ACCOUNT OVERLAY -->
+  <div id="auth-overlay" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card" style="width: min(430px, 100%);">
+      <div class="brand" style="margin-bottom:4px;">
+        <div class="brand-mark">A</div>
+        <div>
+          <div class="brand-title">Sign in to ApplyBot</div>
+          <div class="brand-sub">Per-account Notion workspace, API keys &amp; PPT studio</div>
+        </div>
+      </div>
+      <div class="stage-pills">
+        <button class="pill active auth-tab" data-mode="login" type="button">Sign In</button>
+        <button class="pill auth-tab" data-mode="register" type="button">Create Account</button>
+      </div>
+      <form id="auth-form" style="display:flex; flex-direction:column; gap:10px;">
+        <input id="auth-username" type="text" placeholder="Username (e.g. teja)" required minlength="3" autocomplete="username" class="auth-input" />
+        <input id="auth-password" type="password" placeholder="Password (min 6 chars)" required minlength="6" autocomplete="current-password" class="auth-input" />
+        <div id="auth-hint" class="muted" style="font-size:12px;"></div>
+        <button id="auth-submit" type="submit" class="btn btn-primary">Sign In</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- ACCOUNT API KEYS MODAL -->
+  <div id="keys-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="ideas-header">
+        <div>
+          <h3>Account API Keys (<span id="keys-username"></span>)</h3>
+          <div class="muted">Stored privately inside your account. Leave blank to keep existing key.</div>
+        </div>
+        <button id="btn-close-keys" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+      <form id="keys-form" class="keys-grid">
+        <div class="key-row"><label>NVIDIA_API_KEY <span class="muted" id="st-NVIDIA_API_KEY"></span></label><div class="stop-gate-row"><input name="NVIDIA_API_KEY" type="password" placeholder="nvapi-..." /><button type="button" class="btn btn-ghost btn-sm btn-clear-key" data-key="NVIDIA_API_KEY">Clear</button></div></div>
+        <div class="key-row"><label>GROQ_API_KEY <span class="muted" id="st-GROQ_API_KEY"></span></label><div class="stop-gate-row"><input name="GROQ_API_KEY" type="password" placeholder="gsk_..." /><button type="button" class="btn btn-ghost btn-sm btn-clear-key" data-key="GROQ_API_KEY">Clear</button></div></div>
+        <div class="key-row"><label>NOTION_TOKEN <span class="muted" id="st-NOTION_TOKEN"></span></label><div class="stop-gate-row"><input name="NOTION_TOKEN" type="password" placeholder="ntn_... (share your ApplyBot page)" /><button type="button" class="btn btn-ghost btn-sm btn-clear-key" data-key="NOTION_TOKEN">Clear</button></div></div>
+        <div class="key-row"><label>SERPAPI_API_KEY <span class="muted" id="st-SERPAPI_API_KEY"></span></label><div class="stop-gate-row"><input name="SERPAPI_API_KEY" type="password" placeholder="optional Google Jobs key" /><button type="button" class="btn btn-ghost btn-sm btn-clear-key" data-key="SERPAPI_API_KEY">Clear</button></div></div>
+        <div class="key-row"><label>TELEGRAM_BOT_TOKEN <span class="muted" id="st-TELEGRAM_BOT_TOKEN"></span></label><div class="stop-gate-row"><input name="TELEGRAM_BOT_TOKEN" type="password" placeholder="optional phone alerts" /><button type="button" class="btn btn-ghost btn-sm btn-clear-key" data-key="TELEGRAM_BOT_TOKEN">Clear</button></div></div>
+        <div class="key-row"><label>TELEGRAM_CHAT_ID <span class="muted" id="st-TELEGRAM_CHAT_ID"></span></label><div class="stop-gate-row"><input name="TELEGRAM_CHAT_ID" type="text" placeholder="optional chat id" /><button type="button" class="btn btn-ghost btn-sm btn-clear-key" data-key="TELEGRAM_CHAT_ID">Clear</button></div></div>
+        <div class="packet-actions" style="justify-content: flex-end;">
+          <button type="submit" class="btn btn-primary">Save Account Keys</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- PROFILE / RESUME MODAL -->
+  <div id="profile-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="ideas-header">
+        <div>
+          <h3>Your Resume (<code>.tex</code> LaTeX or Markdown)</h3>
+          <div class="muted" id="profile-status-note">Upload your LaTeX (.tex) resume or paste below. Parsed into <code>profile/cards.md</code> for Step 1 &amp; Slide 10.</div>
+        </div>
+        <button id="btn-close-profile" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+      <div class="stop-gate-row">
+        <input id="profile-file" type="file" accept=".tex,.md,.txt" />
+        <button id="btn-upload-profile-file" class="btn btn-sm">Upload Selected File</button>
+      </div>
+      <textarea id="profile-textarea" rows="13" placeholder="Upload a .tex LaTeX file above, or paste LaTeX / Markdown experience cards here..."></textarea>
+      <div class="packet-actions" style="justify-content: flex-end;">
+        <button id="btn-save-profile" class="btn btn-primary">Save &amp; Rebuild Index</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- INTERACTIVE 10-SLIDE PPT PREVIEW MODAL -->
+  <div id="ppt-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="ppt-viewer-shell">
+      <div class="ppt-viewer-bar">
+        <div>
+          <strong id="ppt-viewer-title">10-Slide Deck Preview</strong>
+          <span class="muted" id="ppt-viewer-sub" style="margin-left:8px;"></span>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <button id="ppt-prev" class="btn btn-ghost btn-sm">← Prev</button>
+          <span id="ppt-counter" class="stage-badge">01 / 10</span>
+          <button id="ppt-next" class="btn btn-ghost btn-sm">Next →</button>
+          <a id="ppt-download-link" class="btn btn-primary btn-sm" href="#">Download PPTX ↓</a>
+          <button id="ppt-close" class="btn btn-ghost btn-sm">Close</button>
+        </div>
+      </div>
+      <div class="ppt-thumbs" id="ppt-thumbs"></div>
+      <div class="ppt-stage-wrap">
+        <div id="ppt-slide-canvas" class="ppt-canvas"></div>
+      </div>
+      <div class="ppt-notes-bar" id="ppt-notes-bar"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

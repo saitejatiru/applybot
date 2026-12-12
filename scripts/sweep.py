@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -30,6 +31,30 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 IDS = DATA / "notion_ids.json"
 SEEN = DATA / "seen.json"
+_CTX = threading.local()
+
+
+def set_context(env: dict[str, str] | None = None, ids_path: Path | None = None, seen_path: Path | None = None) -> None:
+    """Bind per-request account API keys and paths to the current thread."""
+    _CTX.env = dict(env) if env is not None else None
+    _CTX.ids_path = ids_path
+    _CTX.seen_path = seen_path
+
+
+def get_env(name: str, default: str = "") -> str:
+    """Read an API key from thread-local account context first, then process env."""
+    ctx_env = getattr(_CTX, "env", None)
+    if ctx_env is not None:
+        return (ctx_env.get(name) or "").strip() or default
+    return os.environ.get(name, default)
+
+
+def active_ids_path() -> Path:
+    return getattr(_CTX, "ids_path", None) or IDS
+
+
+def active_seen_path() -> Path:
+    return getattr(_CTX, "seen_path", None) or SEEN
 IST = timezone(timedelta(hours=5, minutes=30))
 NOW = datetime.now(timezone.utc)
 TODAY = datetime.now(IST).date().isoformat()
@@ -103,10 +128,11 @@ def when(v):
         return None
 
 
-def job(source, jid, company, title, location, link, text, posted, apply_link=None, kind="ats"):
+def job(source, jid, company, title, location, link, text, posted, apply_link=None, kind="ats", website=None):
     return {"key": f"{source}:{jid}", "source": source.split(":")[0], "company": (company or "").strip(),
             "title": (title or "").strip(), "location": (location or "").strip(), "link": link,
-            "apply": apply_link or link, "text": plain(text), "posted": posted, "kind": kind}
+            "apply": apply_link or link, "text": plain(text), "posted": posted, "kind": kind,
+            "website": (website or "").strip() or None}
 
 
 # ---------------------------------------------------------------- sources
@@ -116,14 +142,100 @@ NAMES = {"razorpaysoftwareprivatelimited": "Razorpay", "100ms": "100ms", "hevoda
          "inmobi": "InMobi", "pocketfm": "Pocket FM", "fampay": "FamPay", "signoz": "SigNoz", "cred": "CRED",
          "sarvam": "Sarvam AI"}
 
+KNOWN_WEBSITES = {
+    "razorpay": "https://razorpay.com/",
+    "razorpaysoftwareprivatelimited": "https://razorpay.com/",
+    "groww": "https://groww.in/",
+    "inmobi": "https://www.inmobi.com/",
+    "glance": "https://glance.com/",
+    "observe.ai": "https://www.observe.ai/",
+    "observeai": "https://www.observe.ai/",
+    "truefoundry": "https://www.truefoundry.com/",
+    "highradius": "https://www.highradius.com/",
+    "meesho": "https://www.meesho.com/",
+    "cred": "https://cred.club/",
+    "zeta": "https://www.zeta.tech/",
+    "hevo data": "https://hevodata.com/",
+    "hevodata": "https://hevodata.com/",
+    "100ms": "https://www.100ms.live/",
+    "mindtickle": "https://www.mindtickle.com/",
+    "fampay": "https://www.famapp.in/",
+    "level ai": "https://thelevel.ai/",
+    "levelai": "https://thelevel.ai/",
+    "pocket fm": "https://pocketfm.com/",
+    "pocketfm": "https://pocketfm.com/",
+    "sarvam ai": "https://www.sarvam.ai/",
+    "sarvam": "https://www.sarvam.ai/",
+    "bolna": "https://www.bolna.ai/",
+    "composio": "https://composio.dev/",
+    "signoz": "https://signoz.io/",
+    "atlan": "https://atlan.com/",
+    "triomics": "https://triomics.com/",
+    "wippi": "https://www.wippi.ai/",
+    "leucine": "https://www.leucinetech.com/",
+}
+
+_JOB_BOARD_HOSTS = (
+    "greenhouse.io", "lever.co", "ashbyhq.com", "remotive.com", "remoteok.com",
+    "himalayas.app", "jobicy.com", "linkedin.com", "workday", "myworkdayjobs",
+    "news.google.com", "google.com", "indeed.com", "naukri.com", "wellfound.com",
+)
+
+
+def resolve_company_website(
+    company: str,
+    website: str | None = None,
+    link: str | None = None,
+    apply_link: str | None = None,
+    lookup_web: bool = True,
+) -> str:
+    """Resolve a company's official website from explicit URL, known ATS map, job URL domain, or DuckDuckGo."""
+    if website and website.strip():
+        w = website.strip()
+        return w if w.startswith("http") else f"https://{w}"
+
+    key = (company or "").strip().lower()
+    if key in KNOWN_WEBSITES:
+        return KNOWN_WEBSITES[key]
+
+    for candidate in (apply_link, link):
+        if not candidate:
+            continue
+        parsed = urllib.parse.urlparse(candidate)
+        host = parsed.netloc.lower()
+        if host and not any(bh in host for bh in _JOB_BOARD_HOSTS):
+            return f"{parsed.scheme or 'https'}://{parsed.netloc}/"
+
+    if not lookup_web or not key:
+        return ""
+
+    try:
+        url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": f'"{company}" official website'})
+        page = fetch(url, tries=1).decode("utf-8", errors="replace")
+        for href in re.findall(r'<a[^>]*class="result__a"[^>]*href="([^"]+)"', page):
+            if "uddg=" in href:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+                href = qs.get("uddg", [href])[0]
+            if not href.startswith("http"):
+                continue
+            parsed = urllib.parse.urlparse(href)
+            host = parsed.netloc.lower()
+            if any(x in host for x in ("linkedin.com", "wikipedia.org", "crunchbase.com", "glassdoor", "ambitionbox", "tracxn")):
+                continue
+            return f"{parsed.scheme}://{parsed.netloc}/"
+    except Exception:
+        pass
+    return ""
+
 
 def ats(board: str):
     kind, slug = board.split(":", 1)
     name = NAMES.get(slug, slug.title())
+    site = KNOWN_WEBSITES.get(slug) or KNOWN_WEBSITES.get(name.lower())
     if kind == "greenhouse":
         d = get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true")
         return [job(board, j["id"], name, j["title"], (j.get("location") or {}).get("name"), j["absolute_url"],
-                    j.get("content"), when(j.get("first_published") or j.get("updated_at"))) for j in d["jobs"]]
+                    j.get("content"), when(j.get("first_published") or j.get("updated_at")), website=site) for j in d["jobs"]]
     if kind == "lever":
         d = get_json(f"https://api.lever.co/v0/postings/{slug}?mode=json")
         out = []
@@ -131,27 +243,29 @@ def ats(board: str):
             text = "\n".join([j.get("descriptionPlain") or ""]
                              + [f"{x.get('text', '')}\n{plain(x.get('content', ''))}" for x in j.get("lists", [])])
             out.append(job(board, j["id"], name, j["text"], (j.get("categories") or {}).get("location"),
-                           j["hostedUrl"], text, when(j.get("createdAt")), j.get("applyUrl")))
+                           j["hostedUrl"], text, when(j.get("createdAt")), j.get("applyUrl"), website=site))
         return out
     if kind == "ashby":
         d = get_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
         return [job(board, j["id"], name, j["title"], j.get("location"), j["jobUrl"],
                     j.get("descriptionPlain") or j.get("descriptionHtml"), when(j.get("publishedAt")),
-                    j.get("applyUrl")) for j in d["jobs"]]
+                    j.get("applyUrl"), website=site) for j in d["jobs"]]
     raise RuntimeError(f"unknown board type {kind}")
 
 
 def remotive():
     d = get_json("https://remotive.com/api/remote-jobs?category=product")
     return [job("remotive", j["id"], j["company_name"], j["title"], j.get("candidate_required_location"), j["url"],
-                j.get("description"), when(j.get("publication_date")), kind="search")
+                j.get("description"), when(j.get("publication_date")), kind="search",
+                website=j.get("company_url"))
             for j in d["jobs"] if OPEN_REMOTE.search(j.get("candidate_required_location") or "")]
 
 
 def remoteok():
     d = get_json("https://remoteok.com/api")
     return [job("remoteok", j["id"], j.get("company"), j.get("position"), j.get("location"), j.get("url"),
-                j.get("description"), when(j.get("date")), j.get("apply_url"), kind="search")
+                j.get("description"), when(j.get("date")), j.get("apply_url"), kind="search",
+                website=j.get("company_url"))
             for j in d if j.get("position") and OPEN_REMOTE.search(j.get("location") or "")]
 
 
@@ -165,7 +279,8 @@ def himalayas():
                 continue
             out.append(job("himalayas", j.get("guid"), j.get("companyName"), j.get("title"),
                            ", ".join(places) or "Remote, worldwide", j.get("guid") or j.get("applicationLink"),
-                           j.get("description"), when(j.get("pubDate")), j.get("applicationLink"), kind="search"))
+                           j.get("description"), when(j.get("pubDate")), j.get("applicationLink"), kind="search",
+                           website=j.get("companyUrl") or j.get("companyWebsite")))
     return out
 
 
@@ -184,7 +299,7 @@ def serpapi(cfg: dict, fail):
         k = f"{q}|{loc}"
         if k in raw:
             continue
-        key = os.environ.get("SERPAPI_API_KEY")
+        key = get_env("SERPAPI_API_KEY")
         if not key:
             raise RuntimeError("SERPAPI_API_KEY is empty")
         params = {"engine": "google_jobs", "q": q, "location": loc, "gl": "in", "hl": "en", "api_key": key}
@@ -286,7 +401,7 @@ def screen(j: dict, cards: list[str], news: list[str]) -> dict:
     for model in GROQ_MODELS:
         try:
             r = get_json("https://api.groq.com/openai/v1/chat/completions", method="POST",
-                         headers={"Authorization": f"Bearer {os.environ.get('GROQ_API_KEY', '')}"},
+                         headers={"Authorization": f"Bearer {get_env('GROQ_API_KEY')}"},
                          body={**body, "model": model}, tries=4)
             out = json.loads(r["choices"][0]["message"]["content"])
             if not isinstance(out.get("reasons"), list) or len(out["reasons"]) < 3:
@@ -317,7 +432,10 @@ def reply_chance(j: dict, s: dict) -> dict:
 # ---------------------------------------------------------------- notion
 
 def notion(method, path, body=None):
-    headers = {"Authorization": f"Bearer {os.environ['NOTION_TOKEN']}", "Notion-Version": "2022-06-28"}
+    token = get_env("NOTION_TOKEN")
+    if not token:
+        raise RuntimeError("NOTION_TOKEN is not configured for this account")
+    headers = {"Authorization": f"Bearer {token}", "Notion-Version": "2022-06-28"}
     time.sleep(0.34)
     return get_json(f"https://api.notion.com/v1/{path}", method=method, headers=headers, body=body)
 
@@ -333,7 +451,8 @@ def sel(*names):
 SCHEMAS = {
     "shortlist": ("ApplyBot Shortlist", {
         "Name": {"title": {}}, "Build": {"checkbox": {}}, "Reply chance": {"number": {}},
-        "Band": sel("High", "Medium", "Low"), "Company": {"rich_text": {}}, "Location": {"rich_text": {}},
+        "Band": sel("High", "Medium", "Low"), "Company": {"rich_text": {}}, "Role": {"rich_text": {}},
+        "Website": {"url": {}}, "Location": {"rich_text": {}},
         "Reasons": {"rich_text": {}}, "Link": {"url": {}}, "Apply": {"url": {}}, "Fit %": {"number": {}},
         "Posted": {"date": {}}, "Added": {"date": {}}, "Source": {"rich_text": {}}, "Dedup key": {"rich_text": {}}}),
     "attention": ("ApplyBot Needs attention", {
@@ -345,8 +464,40 @@ SCHEMAS = {
 
 
 def ensure_dbs() -> dict:
-    ids = json.loads(IDS.read_text()) if IDS.exists() else {}
+    ids_path = active_ids_path()
+    ids = json.loads(ids_path.read_text()) if ids_path.exists() else {}
     page_id = None
+
+    def _find_applybot_page():
+        res = notion("POST", "search", {"query": "ApplyBot", "filter": {"value": "page", "property": "object"}})
+        for p in res.get("results", []):
+            for prop in p.get("properties", {}).values():
+                if prop.get("type") == "title":
+                    t = "".join(x.get("plain_text", "") for x in prop.get("title", []))
+                    if t.strip().lower() == "applybot":
+                        return p["id"]
+        raise RuntimeError("Share an 'ApplyBot' page with your Notion integration first")
+
+    if "tracker" not in ids:
+        dbs = notion("POST", "search", {"query": "ApplyBot", "filter": {"value": "database", "property": "object"}})
+        for d in dbs.get("results", []):
+            t = "".join(x.get("plain_text", "") for x in d.get("title", []))
+            if t.strip().lower() == "applybot tracker":
+                ids["tracker"] = d["id"]
+                break
+        if "tracker" not in ids:
+            page_id = _find_applybot_page()
+            status = [{"name": n} for n in ("To send", "Sent", "Replied", "Bounced")]
+            db = notion("POST", "databases", {
+                "parent": {"type": "page_id", "page_id": page_id},
+                "title": [{"type": "text", "text": {"content": "ApplyBot Tracker"}}],
+                "properties": {"Name": {"title": {}}, "Email": {"email": {}}, "Company": {"rich_text": {}},
+                               "Status": {"select": {"options": status}}, "Sent at": {"date": {}}, "Reply at": {"date": {}}},
+            })
+            ids["tracker"] = db["id"]
+        ids_path.parent.mkdir(parents=True, exist_ok=True)
+        ids_path.write_text(json.dumps(ids, indent=2))
+
     for k, (name, props) in SCHEMAS.items():
         if k in ids:
             continue
@@ -355,7 +506,8 @@ def ensure_dbs() -> dict:
         ids[k] = notion("POST", "databases", {"parent": {"type": "page_id", "page_id": page_id},
                                               "title": [{"type": "text", "text": {"content": name}}],
                                               "properties": props})["id"]
-        IDS.write_text(json.dumps(ids, indent=2))
+        ids_path.parent.mkdir(parents=True, exist_ok=True)
+        ids_path.write_text(json.dumps(ids, indent=2))
     return ids
 
 
@@ -378,14 +530,17 @@ def add_card(db, j):
     s, rc = j["screen"], j["rc"]
     reasons = [str(r) for r in s["reasons"][:3]]
     parts = rc["parts"]
+    site = resolve_company_website(j["company"], j.get("website"), j.get("link"), j.get("apply"))
     split = (f"Fit {parts['fit']}/30 · Problem {parts['problem']}/20 · Edge {parts['edge']}/15 · "
              f"Reachable {parts['reachable']}/15 · Timing {parts['timing']}/10 · Packet: not built yet")
     props = {"Name": {"title": [{"text": {"content": f"{j['company']} · {j['title']}"[:200]}}]},
              "Reply chance": {"number": rc["total"]}, "Band": {"select": {"name": rc["band"]}},
-             "Company": rt(j["company"]), "Location": rt(j["location"]),
+             "Company": rt(j["company"]), "Role": rt(j["title"]), "Location": rt(j["location"]),
              "Reasons": rt("\n".join(f"{i}. {r}" for i, r in enumerate(reasons, 1))),
              "Link": {"url": j["link"]}, "Apply": {"url": j["apply"]}, "Fit %": {"number": j["fit"]},
              "Added": {"date": {"start": TODAY}}, "Source": rt(j["source"]), "Dedup key": rt(j["key"])}
+    if site:
+        props["Website"] = {"url": site}
     if j["posted"]:
         props["Posted"] = {"date": {"start": j["posted"].date().isoformat()}}
 
@@ -396,6 +551,8 @@ def add_card(db, j):
     blocks += [para(r, kind="numbered_list_item") for r in reasons]
     blocks += [para(f"Idea to check (hypothesis): {s.get('problem', '')}"), para("Job posting", j["link"]),
                para("Apply", j["apply"])]
+    if site:
+        blocks.append(para(f"Company website: {site}", site))
     blocks += [para(t, link if len(link) <= 2000 else None, "bulleted_list_item") for t, link in j["news_links"]]
     blocks += [para("Job text", kind="heading_3")]
     blocks += [para(j["text"][i:i + 1900]) for i in range(0, min(len(j["text"]), 7600), 1900)]

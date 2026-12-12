@@ -1,0 +1,1071 @@
+#!/usr/bin/env python3
+"""Local Web UI server for ApplyBot:
+- Per-account login & isolated API key storage (auth_store.py)
+- Mirrors Notion databases per account
+- Step 1: Deep web research + 5 ranked ideas
+- Step 2: 10-slide Recruiter_Product_Pitch_Master_Template.pptx + second-model review & condensation
+
+Run (from applybot/):  .venv/bin/python scripts/ui_server.py [--host 127.0.0.1] [--port 8765]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import threading
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).parent))
+import auth_store as auth  # noqa: E402
+import packet as pkt  # noqa: E402
+import pitch_builder as pb  # noqa: E402
+import sweep as s  # noqa: E402
+from profile_bank import ProfileBank, build_index  # noqa: E402
+
+ROOT = s.ROOT
+UI_DIR = ROOT / "ui"
+CACHE_DIR = s.DATA / "ui_cache"
+IDEAS_DIR = s.DATA / "ideas"
+PACKETS_DIR = ROOT / "out" / "packets"
+
+STAGES = ("Inbox", "Shortlisted", "Finalized", "Skipped")
+TRACKER_STATUSES = ("To send", "Sent", "Replied", "Bounced")
+
+NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+MODEL_OPTIONS = [
+    {"id": "auto", "label": "Auto: Fast + Accurate (Nemotron 3.5 Super 120B -> Mistral 4 -> Kimi K3.1)"},
+    {"id": "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b", "label": "NVIDIA · Nemotron 3.5 Super 120B (~8s, Recommended)"},
+    {"id": "nvidia:mistralai/mistral-large-4-1t-a52b", "label": "NVIDIA · Mistral Large 4 1T (~18s)"},
+    {"id": "nvidia:moonshotai/kimi-k3.1-pro", "label": "NVIDIA · Kimi K3.1 Pro (~26s, Best Copy)"},
+    {"id": "nvidia:nvidia/nemotron-3-ultra-550b-a55b", "label": "NVIDIA · Nemotron 3 Ultra 550B (Deep, slower)"},
+    {"id": "nvidia:z-ai/glm-5.3-flash", "label": "NVIDIA · GLM 5.3 Flash"},
+    {"id": "groq:openai/gpt-oss-120b", "label": "Groq · GPT-OSS 120B (Fallback)"},
+]
+AUTO_NVIDIA_CHAIN = (
+    "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia:mistralai/mistral-large-4-1t-a52b",
+    "nvidia:moonshotai/kimi-k3.1-pro",
+    "nvidia:nvidia/nemotron-3-ultra-550b-a55b",
+)
+GROQ_CHAIN = tuple(f"groq:{m}" for m in s.GROQ_MODELS)
+PACKET_FILES = ("deck.pptx", "outreach.md", "deck_spec.json", "result.json", "deck.pdf")
+SESSION_COOKIE = "applybot_session"
+
+_SCHEMA_LOCK = threading.Lock()
+_SCHEMA_READY = False
+_SCHEMA_DBS: set[str] = set()
+_BANK_LOCK = threading.Lock()
+_BANKS: dict[str, ProfileBank] = {}
+_RUN_LOCK = threading.Lock()
+_RUN_STATE = {"running": False, "task": None, "started_at": None, "finished_at": None, "exit_code": None, "output": ""}
+_WS_CTX = threading.local()
+
+
+def _refresh_env() -> None:
+    """Load any newly set non-empty keys from .env when running without an account session."""
+    env_file = ROOT / ".env"
+    if not env_file.exists():
+        return
+    for line in env_file.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        val = v.strip().strip('"').strip("'")
+        if val and not os.environ.get(k.strip()):
+            os.environ[k.strip()] = val
+
+
+def _ws() -> dict[str, Path] | None:
+    return getattr(_WS_CTX, "paths", None)
+
+
+def _active_ideas_dir() -> Path:
+    ws = _ws()
+    return ws["ideas_dir"] if ws else IDEAS_DIR
+
+
+def _active_cache_dir() -> Path:
+    ws = _ws()
+    return ws["cache_dir"] if ws else CACHE_DIR
+
+
+def _active_packets_dir() -> Path:
+    ws = _ws()
+    return ws["packets_dir"] if ws else PACKETS_DIR
+
+
+def _active_profile_dir() -> Path | None:
+    ws = _ws()
+    return ws["profile_dir"] if ws else None
+
+
+def _active_runs_log() -> Path:
+    ws = _ws()
+    return ws["runs_jsonl"] if ws else (s.DATA / "runs.jsonl")
+
+
+def _get_bank() -> ProfileBank | None:
+    """Lazy-load ProfileBank for the active workspace (or default index)."""
+    ws = _ws()
+    idx_dir = ws["profile_index"] if ws else (ROOT / "data" / "profile_index")
+    key = str(idx_dir)
+    with _BANK_LOCK:
+        if key not in _BANKS and (idx_dir / "meta.json").exists():
+            _BANKS[key] = ProfileBank.load(idx_dir)
+        return _BANKS.get(key)
+
+
+def ensure_ui_schema() -> dict:
+    """Ensure Notion databases exist and Shortlist has UI Stage / Chosen idea / Website / Role properties."""
+    ids = s.ensure_dbs()
+    shortlist_id = ids["shortlist"]
+    with _SCHEMA_LOCK:
+        if _SCHEMA_READY or shortlist_id in _SCHEMA_DBS:
+            return ids
+        db = s.notion("GET", f"databases/{shortlist_id}")
+        props = db.get("properties", {})
+        patch = {}
+        if "Stage" not in props:
+            patch["Stage"] = s.sel(*STAGES)
+        if "Chosen idea" not in props:
+            patch["Chosen idea"] = {"rich_text": {}}
+        if "Website" not in props:
+            patch["Website"] = {"url": {}}
+        if "Role" not in props:
+            patch["Role"] = {"rich_text": {}}
+        if patch:
+            s.notion("PATCH", f"databases/{shortlist_id}", {"properties": patch})
+        _SCHEMA_DBS.add(shortlist_id)
+    return ids
+
+
+def _prop_text(row: dict, name: str) -> str:
+    p = row.get("properties", {}).get(name, {})
+    ptype = p.get("type")
+    if ptype in ("title", "rich_text"):
+        return "".join(t.get("plain_text", "") for t in (p.get(ptype) or []))
+    if ptype == "select":
+        return (p.get("select") or {}).get("name") or ""
+    if ptype == "email":
+        return p.get("email") or ""
+    if ptype == "url":
+        return p.get("url") or ""
+    if ptype == "date":
+        return (p.get("date") or {}).get("start") or ""
+    if ptype == "number":
+        v = p.get("number")
+        return "" if v is None else str(v)
+    return ""
+
+
+def _prop_num(row: dict, name: str) -> int | float | None:
+    return (row.get("properties", {}).get(name) or {}).get("number")
+
+
+def _prop_bool(row: dict, name: str) -> bool:
+    return bool((row.get("properties", {}).get(name) or {}).get("checkbox"))
+
+
+def _safe_id(page_id: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]", "", page_id)
+
+
+def _ideas_path(page_id: str) -> Path:
+    return _active_ideas_dir() / f"{_safe_id(page_id)}.json"
+
+
+def _packet_dir(page_id: str) -> Path:
+    return _active_packets_dir() / _safe_id(page_id)
+
+
+def load_saved_ideas(page_id: str) -> dict | None:
+    p = _ideas_path(page_id)
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def save_ideas(page_id: str, payload: dict) -> None:
+    d = _active_ideas_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    _ideas_path(page_id).write_text(json.dumps(payload, indent=2))
+
+
+def load_packet_info(page_id: str) -> dict | None:
+    folder = _packet_dir(page_id)
+    res_file = folder / "result.json"
+    if not res_file.is_file():
+        return None
+    try:
+        res = json.loads(res_file.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    outreach_md = (folder / "outreach.md").read_text() if (folder / "outreach.md").is_file() else ""
+    deck_spec = None
+    if (folder / "deck_spec.json").is_file():
+        try:
+            deck_spec = json.loads((folder / "deck_spec.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {
+        **res,
+        "outreach_md": outreach_md,
+        "deck_spec": deck_spec,
+        "download_urls": {
+            fn: f"/api/jobs/{_safe_id(page_id)}/packet/{fn}"
+            for fn in PACKET_FILES
+            if (folder / fn).is_file()
+        },
+    }
+
+
+def parse_shortlist_row(row: dict) -> dict:
+    """Convert a Notion Shortlist page row into a clean UI dict."""
+    pid = row["id"]
+    name = _prop_text(row, "Name")
+    company = _prop_text(row, "Company")
+    role = _prop_text(row, "Role") or name
+    if role == name and " · " in name:
+        c_part, _, r_part = name.partition(" · ")
+        company = company or c_part.strip()
+        role = r_part.strip()
+    link = _prop_text(row, "Link")
+    apply_url = _prop_text(row, "Apply")
+    website = _prop_text(row, "Website") or s.resolve_company_website(company, None, link, apply_url, lookup_web=False)
+    build = _prop_bool(row, "Build")
+    raw_stage = _prop_text(row, "Stage")
+    stage = raw_stage if raw_stage in STAGES else ("Shortlisted" if build else "Inbox")
+    saved = load_saved_ideas(pid)
+    chosen_idea = _prop_text(row, "Chosen idea")
+    if not chosen_idea and saved and saved.get("selected_index"):
+        idx = saved["selected_index"]
+        match = next((i for i in saved.get("ideas", []) if i.get("index") == idx), None)
+        if match:
+            chosen_idea = match.get("feature_name") or match.get("title", "")
+    reasons_raw = _prop_text(row, "Reasons")
+    reasons = [re.sub(r"^\d+\.\s*", "", ln).strip() for ln in reasons_raw.splitlines() if ln.strip()]
+    pkt_info = load_packet_info(pid)
+    return {
+        "id": pid,
+        "name": name,
+        "company": company,
+        "role": role,
+        "website": website,
+        "reply_chance": _prop_num(row, "Reply chance") or 0,
+        "band": _prop_text(row, "Band") or "Low",
+        "fit": _prop_num(row, "Fit %") or 0,
+        "location": _prop_text(row, "Location"),
+        "reasons": reasons,
+        "link": link,
+        "apply": apply_url,
+        "posted": _prop_text(row, "Posted"),
+        "added": _prop_text(row, "Added"),
+        "source": _prop_text(row, "Source"),
+        "dedup_key": _prop_text(row, "Dedup key"),
+        "build": build,
+        "stage": stage,
+        "chosen_idea": chosen_idea,
+        "has_ideas": bool(saved and saved.get("ideas")),
+        "selected_idea_index": (saved or {}).get("selected_index"),
+        "has_packet": pkt_info is not None,
+        "notion_url": row.get("url", ""),
+    }
+
+
+def parse_tracker_row(row: dict) -> dict:
+    return {
+        "id": row["id"],
+        "name": _prop_text(row, "Name"),
+        "email": _prop_text(row, "Email"),
+        "company": _prop_text(row, "Company"),
+        "status": _prop_text(row, "Status") or "To send",
+        "sent_at": _prop_text(row, "Sent at"),
+        "reply_at": _prop_text(row, "Reply at"),
+        "notion_url": row.get("url", ""),
+    }
+
+
+def parse_attention_row(row: dict) -> dict:
+    return {
+        "id": row["id"],
+        "name": _prop_text(row, "Name"),
+        "source": _prop_text(row, "Source"),
+        "error": _prop_text(row, "Error"),
+        "when": _prop_text(row, "When"),
+        "done": _prop_bool(row, "Done"),
+        "notion_url": row.get("url", ""),
+    }
+
+
+def parse_run_row(row: dict) -> dict:
+    return {
+        "id": row["id"],
+        "name": _prop_text(row, "Name"),
+        "ref": _prop_text(row, "Ref"),
+        "count": _prop_num(row, "Count") or 0,
+        "when": _prop_text(row, "When"),
+    }
+
+
+def parse_blocks(blocks: list[dict]) -> dict:
+    """Extract score split, hypothesis, news links, and full job text from Notion page blocks."""
+    split_line = ""
+    hypothesis = ""
+    news_links: list[dict] = []
+    job_chunks: list[str] = []
+    in_job_text = False
+
+    for blk in blocks:
+        btype = blk.get("type")
+        content = blk.get(btype) or {}
+        rich = content.get("rich_text") or []
+        text = "".join(t.get("plain_text", "") for t in rich).strip()
+        if btype == "heading_3" and text.lower() == "job text":
+            in_job_text = True
+            continue
+        if in_job_text:
+            if text:
+                job_chunks.append(text)
+            continue
+        if btype == "bulleted_list_item":
+            url = next((t.get("text", {}).get("link", {}).get("url") for t in rich if (t.get("text") or {}).get("link")), "")
+            if not url:
+                url = next((t.get("href") for t in rich if t.get("href")), "")
+            if text:
+                news_links.append({"title": text, "url": url or ""})
+        elif text.startswith("Reply chance ") and "Fit " in text:
+            split_line = text
+        elif text.startswith("Idea to check"):
+            hypothesis = re.sub(r"^Idea to check(?:\s*\(hypothesis\))?:\s*", "", text).strip()
+
+    parts = {}
+    for label, key in (("Fit", "fit"), ("Problem", "problem"), ("Edge", "edge"), ("Reachable", "reachable"), ("Timing", "timing")):
+        m = re.search(rf"{label}\s+(\d+)/(\d+)", split_line)
+        if m:
+            parts[key] = {"score": int(m.group(1)), "max": int(m.group(2))}
+
+    return {
+        "split_line": split_line,
+        "parts": parts,
+        "hypothesis": hypothesis,
+        "news_links": news_links,
+        "job_text": "\n".join(job_chunks).strip(),
+    }
+
+
+def fetch_page_blocks(page_id: str, refresh: bool = False) -> dict:
+    """Fetch and cache Notion page blocks for a job card."""
+    cache_dir = _active_cache_dir()
+    cache_file = cache_dir / f"{_safe_id(page_id)}.json"
+    if not refresh and cache_file.exists():
+        try:
+            return json.loads(cache_file.read_text())
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    all_blocks, cursor = [], None
+    while True:
+        qs = f"?page_size=100{f'&start_cursor={cursor}' if cursor else ''}"
+        d = s.notion("GET", f"blocks/{page_id}/children{qs}")
+        all_blocks.extend(d.get("results", []))
+        if not d.get("has_more"):
+            break
+        cursor = d.get("next_cursor")
+
+    parsed = parse_blocks(all_blocks)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file.write_text(json.dumps(parsed, indent=2))
+    return parsed
+
+
+def get_job_detail(page_id: str, refresh: bool = False) -> dict:
+    """Return full job metadata, cached Notion block content, Step 1 research/ideas, and Step 2 deck info."""
+    page = s.notion("GET", f"pages/{page_id}")
+    card = parse_shortlist_row(page)
+    details = fetch_page_blocks(page_id, refresh=refresh)
+    return {
+        **card,
+        **details,
+        "ideas_doc": load_saved_ideas(page_id),
+        "packet": load_packet_info(page_id),
+    }
+
+
+# ---------------------------------------------------------------- LLM routing (NVIDIA NIM + Groq)
+
+def extract_json_object(text: str) -> dict:
+    """Strip optional reasoning tags or code fences and parse the first JSON object."""
+    cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.S).strip()
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        obj = json.loads(cleaned[start:end + 1])
+        if isinstance(obj, dict):
+            return obj
+    raise ValueError("Model response did not contain a valid JSON object")
+
+
+def _model_candidates(model_choice: str | None, exclude_model: str | None = None) -> list[str]:
+    if _ws() is None:
+        _refresh_env()
+    has_nv = bool(s.get_env("NVIDIA_API_KEY"))
+    has_groq = bool(s.get_env("GROQ_API_KEY"))
+    choice = (model_choice or "auto").strip()
+    order: list[str] = []
+    if choice != "auto":
+        spec = choice if ":" in choice else f"nvidia:{choice}"
+        order.append(spec)
+    if has_nv:
+        for m in AUTO_NVIDIA_CHAIN:
+            if m not in order:
+                order.append(m)
+    if has_groq:
+        for m in GROQ_CHAIN:
+            if m not in order:
+                order.append(m)
+    avail = [
+        m for m in order
+        if (m.startswith("nvidia:") and has_nv) or (m.startswith("groq:") and has_groq)
+    ]
+    if exclude_model and exclude_model in avail and len(avail) > 1:
+        avail = [m for m in avail if m != exclude_model] + [exclude_model]
+    return avail
+
+
+def call_llm_json(
+    messages: list[dict],
+    validator,
+    model_choice: str | None = "auto",
+    exclude_model: str | None = None,
+    temperature: float = 0.35,
+    max_tokens: int = 3600,
+):
+    """Call NVIDIA NIM (preferred when NVIDIA_API_KEY is set) with Groq fallback, validating JSON."""
+    candidates = _model_candidates(model_choice, exclude_model=exclude_model)
+    if not candidates:
+        raise RuntimeError("No LLM API key configured for this account (open API Keys to add NVIDIA or Groq key)")
+
+    last_err = "No model succeeded"
+    for spec in candidates:
+        provider, model_id = spec.split(":", 1)
+        url = NVIDIA_URL if provider == "nvidia" else GROQ_URL
+        key = s.get_env("NVIDIA_API_KEY") if provider == "nvidia" else s.get_env("GROQ_API_KEY")
+        body: dict = {
+            "model": model_id,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if provider == "groq":
+            body["response_format"] = {"type": "json_object"}
+            body["max_completion_tokens"] = max_tokens
+            body["reasoning_effort"] = "low"
+            body.pop("max_tokens", None)
+        else:
+            body["response_format"] = {"type": "json_object"}
+            if model_id.startswith("nvidia/nemotron-"):
+                body["chat_template_kwargs"] = {"enable_thinking": False}
+
+        for attempt in range(2):
+            try:
+                resp = s.get_json(url, method="POST", headers={"Authorization": f"Bearer {key}"}, body=body, tries=1)
+                raw_text = resp["choices"][0]["message"]["content"]
+                parsed = extract_json_object(raw_text)
+                return validator(parsed), spec
+            except RuntimeError as exc:
+                if attempt == 0 and "400" in str(exc) and ("response_format" in body or "chat_template_kwargs" in body):
+                    body.pop("response_format", None)
+                    body.pop("chat_template_kwargs", None)
+                    continue
+                last_err = f"{spec}: {exc}"
+                break
+            except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                last_err = f"{spec}: {exc}"
+                break
+    raise RuntimeError(last_err)
+
+
+# ---------------------------------------------------------------- Step 1 & Step 2
+
+def generate_ideas_for_job(
+    page_id: str,
+    regenerate: bool = False,
+    model_choice: str | None = "auto",
+    website: str | None = None,
+) -> dict:
+    """Step 1: Run 12+ public web searches/fetches + synthesize brief and 5 ranked improvement ideas."""
+    if not regenerate:
+        existing = load_saved_ideas(page_id)
+        if existing and existing.get("research_brief") and len(existing.get("ideas", [])) == 5:
+            return existing
+
+    detail = get_job_detail(page_id)
+    doc = pb.run_step1_research(
+        detail,
+        call_llm_json,
+        website=website,
+        model_choice=model_choice,
+        profile_dir=_active_profile_dir(),
+    )
+    prev = load_saved_ideas(page_id) or {}
+    if not regenerate and prev.get("selected_index"):
+        doc["selected_index"] = prev["selected_index"]
+    save_ideas(page_id, doc)
+    return doc
+
+
+def build_packet_for_job(
+    page_id: str,
+    model_choice: str | None = "auto",
+    selected_index: int | None = None,
+    custom_idea: str | None = None,
+) -> dict:
+    """Step 2: Build the 10-slide editable PPTX, cross-review with a second model, and render."""
+    detail = get_job_detail(page_id)
+    ideas_doc = load_saved_ideas(page_id)
+    if selected_index is not None and ideas_doc:
+        ideas_doc["selected_index"] = selected_index
+        save_ideas(page_id, ideas_doc)
+
+    result = pb.run_step2_build_deck(
+        detail,
+        ideas_doc,
+        call_llm_json,
+        _packet_dir(page_id),
+        selected_index=selected_index,
+        custom_idea=custom_idea,
+        model_choice=model_choice,
+        profile_dir=_active_profile_dir(),
+    )
+    pkt.append_event(
+        _active_runs_log(),
+        {
+            "ts": result["built_at"],
+            "event": "packet_built",
+            "packet_id": _safe_id(page_id)[:12],
+            "check": "passed",
+            "quality": "template_10",
+            "band": "High",
+            "total": 0,
+            "has_email_a": True,
+            "contacts": 2,
+            "warnings": len(result["qa"].get("placeholders_to_verify") or []),
+        },
+    )
+    return load_packet_info(page_id) or result
+
+
+# ---------------------------------------------------------------- State & Notion mutations
+
+def update_job_stage(
+    page_id: str,
+    stage: str,
+    chosen_idea: str | None = None,
+    generate: bool = False,
+    model_choice: str | None = "auto",
+    website: str | None = None,
+) -> dict:
+    """Update a Shortlist job's Stage and Build flag in Notion, optionally running Step 1."""
+    if stage not in STAGES:
+        raise ValueError(f"Invalid stage: {stage}")
+    ensure_ui_schema()
+    props: dict = {
+        "Stage": {"select": {"name": stage}},
+        "Build": {"checkbox": stage in ("Shortlisted", "Finalized")},
+    }
+    if chosen_idea is not None:
+        props["Chosen idea"] = s.rt(chosen_idea)
+    updated_page = s.notion("PATCH", f"pages/{page_id}", {"properties": props})
+    existing = load_saved_ideas(page_id)
+    if generate or (stage == "Shortlisted" and not (existing and existing.get("research_brief"))):
+        ideas_doc = generate_ideas_for_job(page_id, regenerate=False, model_choice=model_choice, website=website)
+    else:
+        ideas_doc = existing
+    card = parse_shortlist_row(updated_page)
+    card["ideas_doc"] = ideas_doc
+    card["packet"] = load_packet_info(page_id)
+    return card
+
+
+def select_idea_for_job(
+    page_id: str,
+    index: int,
+    finalize: bool = True,
+    build_deck: bool = False,
+    custom_idea: str | None = None,
+    model_choice: str | None = "auto",
+) -> dict:
+    """Select one of the 5 Step-1 ideas, mark Finalized in Notion, and optionally run Step 2."""
+    doc = load_saved_ideas(page_id)
+    if not doc:
+        raise ValueError("Run Step 1 research & 5 ideas first")
+    match = next((i for i in doc.get("ideas", []) if i.get("index") == index), None)
+    if not match:
+        raise ValueError(f"Idea #{index} not found")
+    doc["selected_index"] = index
+    save_ideas(page_id, doc)
+    name = match.get("feature_name") or match.get("title") or f"Idea #{index}"
+    sol = match.get("proposed_solution") or match.get("pitch") or ""
+    chosen_text = f"{name} — {custom_idea or sol}"
+
+    if finalize:
+        card = update_job_stage(page_id, "Finalized", chosen_idea=chosen_text, generate=False)
+    else:
+        ensure_ui_schema()
+        page = s.notion("PATCH", f"pages/{page_id}", {"properties": {"Chosen idea": s.rt(chosen_text)}})
+        card = parse_shortlist_row(page)
+        card["ideas_doc"] = doc
+
+    if build_deck:
+        card["packet"] = build_packet_for_job(page_id, model_choice=model_choice, selected_index=index, custom_idea=custom_idea)
+        card["has_packet"] = True
+    else:
+        card["packet"] = load_packet_info(page_id)
+    return card
+
+
+def get_full_state(username: str | None = None) -> dict:
+    """Fetch Notion databases (if NOTION_TOKEN is configured for this account) and local runs."""
+    if _ws() is None:
+        _refresh_env()
+    has_notion = bool(s.get_env("NOTION_TOKEN"))
+    notion_error = None
+    shortlist, tracker, attention, runs = [], [], [], []
+    if has_notion:
+        try:
+            ids = ensure_ui_schema()
+            shortlist = [parse_shortlist_row(r) for r in s.rows(ids["shortlist"])]
+            tracker = [parse_tracker_row(r) for r in s.rows(ids["tracker"])]
+            attention = [parse_attention_row(r) for r in s.rows(ids["attention"])]
+            runs = [parse_run_row(r) for r in s.rows(ids["runs"])]
+        except Exception as exc:
+            notion_error = str(exc)
+
+    local_runs = []
+    runs_file = _active_runs_log()
+    if runs_file.exists():
+        for line in runs_file.read_text().splitlines()[-30:]:
+            try:
+                local_runs.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+        local_runs.reverse()
+
+    profile = pb.get_candidate_profile(_active_profile_dir())
+    acc = auth.get_account(username) if username else None
+    keys_masked = auth.mask_keys((acc or {}).get("keys") or {}) if acc else {}
+
+    return {
+        "username": username,
+        "shortlist": shortlist,
+        "tracker": tracker,
+        "attention": attention,
+        "runs": runs,
+        "local_runs": local_runs,
+        "run_status": dict(_RUN_STATE),
+        "profile_loaded": _get_bank() is not None,
+        "profile_is_sample": profile["is_sample"],
+        "notion_configured": has_notion,
+        "notion_error": notion_error,
+        "nvidia_configured": bool(s.get_env("NVIDIA_API_KEY")),
+        "groq_configured": bool(s.get_env("GROQ_API_KEY")),
+        "keys_masked": keys_masked,
+        "model_options": MODEL_OPTIONS,
+    }
+
+
+def create_tracker_entry(body: dict) -> dict:
+    ids = ensure_ui_schema()
+    name = (body.get("name") or "").strip()
+    company = (body.get("company") or "").strip()
+    email = (body.get("email") or "").strip()
+    status = (body.get("status") or "To send").strip()
+    if status not in TRACKER_STATUSES:
+        raise ValueError(f"Invalid status: {status}")
+    if not name:
+        raise ValueError("Contact or role name is required")
+    props: dict = {
+        "Name": {"title": [{"text": {"content": name[:200]}}]},
+        "Company": s.rt(company),
+        "Status": {"select": {"name": status}},
+    }
+    if email:
+        props["Email"] = {"email": email}
+    if status == "Sent":
+        props["Sent at"] = {"date": {"start": s.TODAY}}
+    page = s.notion("POST", "pages", {"parent": {"database_id": ids["tracker"]}, "properties": props})
+    return parse_tracker_row(page)
+
+
+def update_tracker_entry(page_id: str, body: dict) -> dict:
+    props: dict = {}
+    if "status" in body:
+        st = body["status"]
+        if st not in TRACKER_STATUSES:
+            raise ValueError(f"Invalid status: {st}")
+        props["Status"] = {"select": {"name": st}}
+        if st == "Sent" and not body.get("sent_at"):
+            props["Sent at"] = {"date": {"start": s.TODAY}}
+        if st == "Replied" and not body.get("reply_at"):
+            props["Reply at"] = {"date": {"start": s.TODAY}}
+    if "email" in body:
+        props["Email"] = {"email": body["email"] or None}
+    if "company" in body:
+        props["Company"] = s.rt(body["company"])
+    if "name" in body and body["name"].strip():
+        props["Name"] = {"title": [{"text": {"content": body["name"].strip()[:200]}}]}
+    page = s.notion("PATCH", f"pages/{page_id}", {"properties": props})
+    return parse_tracker_row(page)
+
+
+def update_attention_done(page_id: str, done: bool) -> dict:
+    page = s.notion("PATCH", f"pages/{page_id}", {"properties": {"Done": {"checkbox": bool(done)}}})
+    return parse_attention_row(page)
+
+
+def start_background_task(task: str, account_keys: dict[str, str] | None = None) -> dict:
+    """Trigger scripts/sweep.py --no-serp or scripts/radar.py in the background."""
+    if task not in ("sweep", "radar"):
+        raise ValueError(f"Unknown task: {task}")
+    with _RUN_LOCK:
+        if _RUN_STATE["running"]:
+            raise RuntimeError(f"Task '{_RUN_STATE['task']}' is already running")
+        _RUN_STATE.update({
+            "running": True,
+            "task": task,
+            "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "finished_at": None,
+            "exit_code": None,
+            "output": "",
+        })
+
+    cmd = [sys.executable, str(ROOT / "scripts" / f"{task}.py")]
+    if task == "sweep":
+        cmd.append("--no-serp")
+    proc_env = {**os.environ, **{k: v for k, v in (account_keys or {}).items() if v}}
+
+    def _worker():
+        try:
+            proc = subprocess.run(cmd, cwd=str(ROOT), env=proc_env, capture_output=True, text=True, timeout=420)
+            out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+            code = proc.returncode
+        except Exception as exc:
+            out = f"Error running {task}: {exc}"
+            code = 1
+        with _RUN_LOCK:
+            _RUN_STATE.update({
+                "running": False,
+                "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "exit_code": code,
+                "output": out[-4000:],
+            })
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return dict(_RUN_STATE)
+
+
+class ApplyBotUIHandler(BaseHTTPRequestHandler):
+    """HTTP handler serving the static UI, auth endpoints, per-account keys, PPTX downloads, and APIs."""
+
+    def log_message(self, format: str, *args) -> None:
+        sys.stderr.write(f"[ui] {args[0] if args else ''}\n")
+
+    def _send_json(self, code: int, data: dict, extra_headers: list[tuple[str, str]] | None = None) -> None:
+        raw = json.dumps(data).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        for hk, hv in (extra_headers or []):
+            self.send_header(hk, hv)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_file(self, target: Path, download_name: str | None = None) -> None:
+        ctype, _ = mimetypes.guess_type(str(target))
+        data = target.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", ctype or "application/octet-stream")
+        if download_name:
+            disp = "attachment" if download_name.endswith(".pptx") else "inline"
+            self.send_header("Content-Disposition", f'{disp}; filename="{download_name}"')
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0:
+            return {}
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def _serve_static(self, rel_path: str) -> None:
+        clean = "index.html" if rel_path in ("", "/") else rel_path.lstrip("/")
+        target = (UI_DIR / clean).resolve()
+        if not str(target).startswith(str(UI_DIR.resolve())) or not target.is_file():
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        self._send_file(target)
+
+    def _current_user(self) -> dict | None:
+        cookie_hdr = self.headers.get("Cookie", "")
+        if not cookie_hdr:
+            return None
+        c = SimpleCookie()
+        c.load(cookie_hdr)
+        morsel = c.get(SESSION_COOKIE)
+        username = auth.verify_session(morsel.value if morsel else None)
+        return auth.get_account(username) if username else None
+
+    def _cookie_header(self, username: str | None) -> tuple[str, str]:
+        if username:
+            tok = auth.sign_session(username)
+            return ("Set-Cookie", f"{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.SESSION_TTL_SECONDS}")
+        return ("Set-Cookie", f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+
+    def _bind_account(self, acc: dict) -> None:
+        ws = auth.workspace_paths(acc["username"])
+        ws["base"].mkdir(parents=True, exist_ok=True)
+        ws["profile_dir"].mkdir(parents=True, exist_ok=True)
+        _WS_CTX.paths = ws
+        s.set_context(env=acc.get("keys") or {}, ids_path=ws["notion_ids"], seen_path=ws["seen"])
+
+    def _unbind_account(self) -> None:
+        _WS_CTX.paths = None
+        s.set_context(None)
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+        try:
+            if not path.startswith("/api/"):
+                self._serve_static(path)
+                return
+            acc = self._current_user()
+            if path == "/api/auth/me":
+                if not acc:
+                    self._send_json(200, {"authenticated": False, "accounts": auth.list_accounts()})
+                else:
+                    self._send_json(200, {
+                        "authenticated": True,
+                        "username": acc["username"],
+                        "keys_masked": auth.mask_keys(acc.get("keys") or {}),
+                    })
+                return
+            if not acc:
+                self._send_json(401, {"error": "Authentication required"})
+                return
+
+            self._bind_account(acc)
+            try:
+                if path == "/api/state":
+                    self._send_json(200, get_full_state(username=acc["username"]))
+                elif path == "/api/account/keys":
+                    self._send_json(200, {"username": acc["username"], "keys_masked": auth.mask_keys(acc.get("keys") or {})})
+                elif path == "/api/profile":
+                    self._send_json(200, pb.get_candidate_profile(_active_profile_dir()))
+                elif path == "/api/run/status":
+                    self._send_json(200, dict(_RUN_STATE))
+                elif m := re.fullmatch(r"/api/jobs/([^/]+)/packet/([^/]+)", path):
+                    fn = m.group(2)
+                    if fn not in PACKET_FILES:
+                        self._send_json(404, {"error": "File not allowed"})
+                        return
+                    target = _packet_dir(m.group(1)) / fn
+                    if not target.is_file():
+                        self._send_json(404, {"error": "Packet file not built yet"})
+                        return
+                    self._send_file(target, download_name=fn)
+                elif m := re.fullmatch(r"/api/jobs/([^/]+)", path):
+                    refresh = qs.get("refresh", ["0"])[0] == "1"
+                    self._send_json(200, get_job_detail(m.group(1), refresh=refresh))
+                else:
+                    self._send_json(404, {"error": "Not found"})
+            finally:
+                self._unbind_account()
+        except Exception as exc:
+            sys.stderr.write(f"[ui] ERROR GET {path}: {type(exc).__name__}: {exc}\n")
+            self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+
+    def do_POST(self) -> None:
+        path = urlparse(self.path).path
+        try:
+            body = self._read_json()
+            if path == "/api/auth/login":
+                acc = auth.authenticate(body.get("username", ""), body.get("password", ""))
+                if not acc:
+                    self._send_json(401, {"error": "Invalid username or password"})
+                    return
+                self._send_json(200, {
+                    "authenticated": True,
+                    "username": acc["username"],
+                    "keys_masked": auth.mask_keys(acc.get("keys") or {}),
+                }, [self._cookie_header(acc["username"])])
+                return
+            if path == "/api/auth/register":
+                acc = auth.create_account(body.get("username", ""), body.get("password", ""))
+                self._send_json(200, {
+                    "authenticated": True,
+                    "username": acc["username"],
+                    "keys_masked": auth.mask_keys(acc.get("keys") or {}),
+                }, [self._cookie_header(acc["username"])])
+                return
+            if path == "/api/auth/logout":
+                self._send_json(200, {"authenticated": False}, [self._cookie_header(None)])
+                return
+
+            acc = self._current_user()
+            if not acc:
+                self._send_json(401, {"error": "Authentication required"})
+                return
+
+            self._bind_account(acc)
+            try:
+                if path == "/api/account/keys":
+                    updated = auth.update_account_keys(acc["username"], body.get("keys") or {})
+                    self._bind_account(updated)
+                    notion_ok, notion_err = False, None
+                    if (updated.get("keys") or {}).get("NOTION_TOKEN"):
+                        try:
+                            ensure_ui_schema()
+                            notion_ok = True
+                        except Exception as exc:
+                            notion_err = str(exc)
+                    self._send_json(200, {
+                        "username": updated["username"],
+                        "keys_masked": auth.mask_keys(updated.get("keys") or {}),
+                        "notion_ok": notion_ok,
+                        "notion_error": notion_err,
+                    })
+                elif path == "/api/profile":
+                    pdir = _active_profile_dir()
+                    saved = pb.save_candidate_profile(body.get("text", ""), filename=body.get("filename", ""), profile_dir=pdir)
+                    ws = _ws()
+                    idx_dir = ws["profile_index"] if ws else (ROOT / "data" / "profile_index")
+                    cards_p = ws["cards_md"] if ws else (ROOT / "profile" / "cards.md")
+                    try:
+                        build_index(cards_p, idx_dir)
+                        with _BANK_LOCK:
+                            _BANKS.pop(str(idx_dir), None)
+                    except Exception:
+                        pass
+                    self._send_json(200, saved)
+                elif m := re.fullmatch(r"/api/jobs/([^/]+)/stage", path):
+                    res = update_job_stage(
+                        m.group(1),
+                        body.get("stage", "Shortlisted"),
+                        chosen_idea=body.get("chosen_idea"),
+                        generate=bool(body.get("generate_ideas", False)),
+                        model_choice=body.get("model"),
+                        website=body.get("website"),
+                    )
+                    self._send_json(200, res)
+                elif m := re.fullmatch(r"/api/jobs/([^/]+)/ideas", path):
+                    doc = generate_ideas_for_job(
+                        m.group(1),
+                        regenerate=bool(body.get("regenerate", False)),
+                        model_choice=body.get("model"),
+                        website=body.get("website"),
+                    )
+                    self._send_json(200, doc)
+                elif m := re.fullmatch(r"/api/jobs/([^/]+)/select_idea", path):
+                    res = select_idea_for_job(
+                        m.group(1),
+                        int(body["index"]),
+                        finalize=bool(body.get("finalize", True)),
+                        build_deck=bool(body.get("build_deck", False)),
+                        custom_idea=body.get("custom_idea"),
+                        model_choice=body.get("model"),
+                    )
+                    self._send_json(200, res)
+                elif m := re.fullmatch(r"/api/jobs/([^/]+)/packet", path):
+                    res = build_packet_for_job(
+                        m.group(1),
+                        model_choice=body.get("model"),
+                        selected_index=body.get("selected_index"),
+                        custom_idea=body.get("custom_idea"),
+                    )
+                    self._send_json(200, res)
+                elif path == "/api/tracker":
+                    self._send_json(200, create_tracker_entry(body))
+                elif path == "/api/run":
+                    self._send_json(202, start_background_task(body.get("task", ""), account_keys=acc.get("keys") or {}))
+                else:
+                    self._send_json(404, {"error": "Not found"})
+            finally:
+                self._unbind_account()
+        except ValueError as exc:
+            sys.stderr.write(f"[ui] 400 POST {path}: {exc}\n")
+            self._send_json(400, {"error": str(exc)})
+        except Exception as exc:
+            sys.stderr.write(f"[ui] ERROR POST {path}: {type(exc).__name__}: {exc}\n")
+            self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+
+    def do_PATCH(self) -> None:
+        path = urlparse(self.path).path
+        try:
+            acc = self._current_user()
+            if not acc:
+                self._send_json(401, {"error": "Authentication required"})
+                return
+            body = self._read_json()
+            self._bind_account(acc)
+            try:
+                if m := re.fullmatch(r"/api/tracker/([^/]+)", path):
+                    self._send_json(200, update_tracker_entry(m.group(1), body))
+                elif m := re.fullmatch(r"/api/attention/([^/]+)", path):
+                    self._send_json(200, update_attention_done(m.group(1), bool(body.get("done"))))
+                else:
+                    self._send_json(404, {"error": "Not found"})
+            finally:
+                self._unbind_account()
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+        except Exception as exc:
+            self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Run the ApplyBot local Web UI")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8765)
+    a = ap.parse_args()
+    s.load_dotenv()
+    created = auth.ensure_default_accounts()
+    if created:
+        print(f"Starter login credentials saved to data/accounts/CREDENTIALS.txt for: {', '.join(u for u, _ in created)}", flush=True)
+    server = ThreadingHTTPServer((a.host, a.port), ApplyBotUIHandler)
+    print(f"ApplyBot UI running at http://{a.host}:{a.port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping ApplyBot UI.")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

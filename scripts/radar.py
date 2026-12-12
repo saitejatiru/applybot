@@ -58,6 +58,7 @@ def main() -> int:
             print(f"  {company}: {title}")
             continue
         j = {"key": key, "source": "radar", "company": company, "title": "Radar watch (no opening)",
+             "website": s.resolve_company_website(company, link=link),
              "location": "", "link": link, "apply": link, "posted": None, "kind": "radar", "text": title,
              "news": [title], "news_links": [(title, link)], "fit": 0,
              "screen": {"reasons": [f"Headline: {title}", "No opening found; type-B email only",

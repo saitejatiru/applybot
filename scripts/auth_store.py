@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Per-account authentication, signed session cookies, and isolated API key storage.
+
+All sensitive user records, password hashes, and API keys live under data/accounts/ (git-ignored).
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT / "data"
+ACCOUNTS_DIR = DATA_DIR / "accounts"
+WORKSPACES_DIR = DATA_DIR / "workspaces"
+
+KEY_NAMES = (
+    "NOTION_TOKEN",
+    "NVIDIA_API_KEY",
+    "GROQ_API_KEY",
+    "SERPAPI_API_KEY",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
+)
+SESSION_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
+USERNAME_RE = re.compile(r"^[a-zA-Z0-9_-]{3,32}$")
+
+
+def _accounts_dir() -> Path:
+    return ACCOUNTS_DIR
+
+
+def _workspaces_dir() -> Path:
+    return WORKSPACES_DIR
+
+
+def _session_secret() -> bytes:
+    d = _accounts_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    sec_file = d / ".session_secret"
+    if sec_file.is_file():
+        return sec_file.read_bytes().strip()
+    secret = secrets.token_hex(32).encode("utf-8")
+    sec_file.write_bytes(secret)
+    try:
+        os.chmod(sec_file, 0o600)
+    except OSError:
+        pass
+    return secret
+
+
+def hash_password(password: str, salt_hex: str | None = None) -> tuple[str, str]:
+    """Hash a password using scrypt with a random 16-byte salt."""
+    if len(password) < 6:
+        raise ValueError("Password must be at least 6 characters")
+    salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return salt.hex(), digest.hex()
+
+
+def verify_password(password: str, salt_hex: str, expected_hex: str) -> bool:
+    try:
+        _, got = hash_password(password, salt_hex=salt_hex)
+    except ValueError:
+        return False
+    return hmac.compare_digest(got, expected_hex)
+
+
+def _user_path(username: str) -> Path:
+    clean = username.strip().lower()
+    if not USERNAME_RE.match(clean):
+        raise ValueError("Username must be 3-32 chars (letters, numbers, _ or -)")
+    return _accounts_dir() / f"{clean}.json"
+
+
+def mask_keys(keys: dict[str, str]) -> dict[str, dict]:
+    """Return non-secret masked status for UI rendering (never expose full secret values)."""
+    out = {}
+    for k in KEY_NAMES:
+        val = (keys.get(k) or "").strip()
+        preview = f"••••{val[-4:]}" if len(val) >= 6 else ("••••" if val else "")
+        out[k] = {"configured": bool(val), "preview": preview}
+    return out
+
+
+def workspace_paths(username: str) -> dict[str, Path]:
+    """Isolated per-account directories and files."""
+    base = _workspaces_dir() / username.strip().lower()
+    return {
+        "base": base,
+        "notion_ids": base / "notion_ids.json",
+        "seen": base / "seen.json",
+        "runs_jsonl": base / "runs.jsonl",
+        "ideas_dir": base / "ideas",
+        "cache_dir": base / "ui_cache",
+        "packets_dir": base / "packets",
+        "profile_dir": base / "profile",
+        "cards_md": base / "profile" / "cards.md",
+        "resume_tex": base / "profile" / "resume.tex",
+        "profile_index": base / "profile_index",
+    }
+
+
+def _seed_teja_workspace(ws: dict[str, Path]) -> None:
+    """Migrate existing root data/ and profile/ into teja's isolated workspace on first boot."""
+    ws["base"].mkdir(parents=True, exist_ok=True)
+    ws["profile_dir"].mkdir(parents=True, exist_ok=True)
+    copies = [
+        (DATA_DIR / "notion_ids.json", ws["notion_ids"]),
+        (DATA_DIR / "seen.json", ws["seen"]),
+        (DATA_DIR / "runs.jsonl", ws["runs_jsonl"]),
+        (ROOT / "profile" / "cards.md", ws["cards_md"]),
+        (ROOT / "profile" / "resume.tex", ws["resume_tex"]),
+    ]
+    for src, dst in copies:
+        if src.is_file() and not dst.exists():
+            shutil.copy2(src, dst)
+    dir_copies = [
+        (DATA_DIR / "ideas", ws["ideas_dir"]),
+        (DATA_DIR / "ui_cache", ws["cache_dir"]),
+        (ROOT / "out" / "packets", ws["packets_dir"]),
+        (DATA_DIR / "profile_index", ws["profile_index"]),
+    ]
+    for src, dst in dir_copies:
+        if src.is_dir() and not dst.exists():
+            shutil.copytree(src, dst)
+
+
+def _read_dotenv_keys() -> dict[str, str]:
+    env_file = ROOT / ".env"
+    found: dict[str, str] = {}
+    if not env_file.exists():
+        return found
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k in KEY_NAMES and v:
+            found[k] = v
+    return found
+
+
+def create_account(username: str, password: str, initial_keys: dict[str, str] | None = None) -> dict:
+    clean = username.strip().lower()
+    path = _user_path(clean)
+    if path.exists():
+        raise ValueError(f"Account '{clean}' already exists")
+    salt, digest = hash_password(password)
+    keys = {k: (initial_keys or {}).get(k, "").strip() for k in KEY_NAMES if (initial_keys or {}).get(k, "").strip()}
+    record = {
+        "username": clean,
+        "salt": salt,
+        "password_hash": digest,
+        "keys": keys,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    ws = workspace_paths(clean)
+    ws["base"].mkdir(parents=True, exist_ok=True)
+    ws["profile_dir"].mkdir(parents=True, exist_ok=True)
+    return record
+
+
+def get_account(username: str) -> dict | None:
+    try:
+        path = _user_path(username)
+    except ValueError:
+        return None
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def authenticate(username: str, password: str) -> dict | None:
+    acc = get_account(username)
+    if not acc:
+        return None
+    if not verify_password(password, acc["salt"], acc["password_hash"]):
+        return None
+    return acc
+
+
+def update_account_keys(username: str, updates: dict[str, str]) -> dict:
+    acc = get_account(username)
+    if not acc:
+        raise ValueError("Account not found")
+    keys = dict(acc.get("keys") or {})
+    for k in KEY_NAMES:
+        if k not in updates:
+            continue
+        val = (updates[k] or "").strip()
+        if val:
+            keys[k] = val
+        elif updates[k] == "":
+            keys.pop(k, None)
+    acc["keys"] = keys
+    acc["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    _user_path(username).write_text(json.dumps(acc, indent=2), encoding="utf-8")
+    return acc
+
+
+def list_accounts() -> list[str]:
+    d = _accounts_dir()
+    if not d.is_dir():
+        return []
+    return sorted(p.stem for p in d.glob("*.json"))
+
+
+def ensure_default_accounts() -> list[tuple[str, str]]:
+    """Ensure starter accounts exist on first boot; returns any newly generated (user, password) pairs."""
+    created: list[tuple[str, str]] = []
+    if not list_accounts():
+        teja_pw = secrets.token_urlsafe(10)
+        sathwik_pw = secrets.token_urlsafe(10)
+        dotenv_keys = _read_dotenv_keys()
+        create_account("teja", teja_pw, initial_keys=dotenv_keys)
+        _seed_teja_workspace(workspace_paths("teja"))
+        create_account("sathwik", sathwik_pw, initial_keys={})
+        created = [("teja", teja_pw), ("sathwik", sathwik_pw)]
+        creds_file = _accounts_dir() / "CREDENTIALS.txt"
+        creds_file.write_text(
+            "ApplyBot Local Login Credentials (git-ignored — keep private)\n"
+            + "\n".join(f"  username: {u}   password: {p}" for u, p in created)
+            + "\n",
+            encoding="utf-8",
+        )
+        try:
+            os.chmod(creds_file, 0o600)
+        except OSError:
+            pass
+    return created
+
+
+def sign_session(username: str) -> str:
+    exp = int(time.time()) + SESSION_TTL_SECONDS
+    payload = json.dumps({"u": username.strip().lower(), "exp": exp}, separators=(",", ":")).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    sig = hmac.new(_session_secret(), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def verify_session(token: str | None) -> str | None:
+    if not token or "." not in token:
+        return None
+    b64, sig = token.split(".", 1)
+    expected = hmac.new(_session_secret(), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        padded = b64 + "=" * (-len(b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if int(data.get("exp", 0)) < int(time.time()):
+            return None
+        user = data.get("u")
+        return user if get_account(user or "") else None
+    except Exception:
+        return None

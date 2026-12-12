@@ -1,6 +1,6 @@
 // ApplyBot Gmail watcher. Reads mail only (gmail.readonly). Never writes to Gmail.
 // Script properties needed: NOTION_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-const TRACKER_DB = '42d9d87d-dcea-81b9-af4a-c307b0e6bd9a';
+const TRACKER_DB = '434c8386-4aab-81a9-a234-c0b3985d751e';
 
 function props_() { return PropertiesService.getScriptProperties(); }
 
