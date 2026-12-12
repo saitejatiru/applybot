@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = ROOT / "data"
+DATA_DIR = Path("/tmp/applybot_data") if os.environ.get("VERCEL") else (ROOT / "data")
 ACCOUNTS_DIR = DATA_DIR / "accounts"
 WORKSPACES_DIR = DATA_DIR / "workspaces"
 
@@ -43,6 +43,12 @@ def _workspaces_dir() -> Path:
 
 
 def _session_secret() -> bytes:
+    env_sec = (os.environ.get("APPLYBOT_SECRET") or "").strip()
+    if env_sec:
+        return hashlib.sha256(env_sec.encode("utf-8")).digest()
+    if os.environ.get("VERCEL"):
+        seed = os.environ.get("VERCEL_PROJECT_ID") or os.environ.get("VERCEL_URL") or "applybot-vercel-default"
+        return hashlib.sha256(f"applybot:{seed}".encode("utf-8")).digest()
     d = _accounts_dir()
     d.mkdir(parents=True, exist_ok=True)
     sec_file = d / ".session_secret"
@@ -255,6 +261,76 @@ def sign_session(username: str) -> str:
     return f"{b64}.{sig}"
 
 
+def _xor_stream(data: bytes, key: bytes, nonce: bytes) -> bytes:
+    out = bytearray(len(data))
+    counter = 0
+    pos = 0
+    while pos < len(data):
+        block = hashlib.sha256(key + nonce + counter.to_bytes(4, "big")).digest()
+        take = min(len(block), len(data) - pos)
+        for i in range(take):
+            out[pos + i] = data[pos + i] ^ block[i]
+        pos += take
+        counter += 1
+    return bytes(out)
+
+
+def encrypt_vault(acc: dict) -> str:
+    """Encrypt+MAC account record into a compact token so Vercel cold starts preserve logins & keys."""
+    key = hashlib.sha256(b"vault:" + _session_secret()).digest()
+    nonce = secrets.token_bytes(12)
+    payload = json.dumps(
+        {"u": acc["username"], "s": acc["salt"], "h": acc["password_hash"], "k": acc.get("keys") or {}},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    ct = _xor_stream(payload, key, nonce)
+    mac = hmac.new(key, nonce + ct, hashlib.sha256).digest()[:16]
+    return base64.urlsafe_b64encode(nonce + mac + ct).decode("ascii").rstrip("=")
+
+
+def decrypt_vault(token: str | None) -> dict | None:
+    if not token:
+        return None
+    try:
+        key = hashlib.sha256(b"vault:" + _session_secret()).digest()
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+        if len(raw) < 28:
+            return None
+        nonce, mac, ct = raw[:12], raw[12:28], raw[28:]
+        expected = hmac.new(key, nonce + ct, hashlib.sha256).digest()[:16]
+        if not hmac.compare_digest(mac, expected):
+            return None
+        data = json.loads(_xor_stream(ct, key, nonce).decode("utf-8"))
+        username = (data.get("u") or "").strip().lower()
+        if not USERNAME_RE.match(username):
+            return None
+        return {
+            "username": username,
+            "salt": data["s"],
+            "password_hash": data["h"],
+            "keys": data.get("k") or {},
+        }
+    except Exception:
+        return None
+
+
+def restore_from_vault(token: str | None) -> dict | None:
+    """Restore an account from a verified vault cookie if ephemeral /tmp was reset."""
+    rec = decrypt_vault(token)
+    if not rec:
+        return None
+    existing = get_account(rec["username"])
+    if existing:
+        return existing
+    path = _user_path(rec["username"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    ws = workspace_paths(rec["username"])
+    ws["base"].mkdir(parents=True, exist_ok=True)
+    ws["profile_dir"].mkdir(parents=True, exist_ok=True)
+    return rec
+
+
 def verify_session(token: str | None) -> str | None:
     if not token or "." not in token:
         return None
@@ -267,7 +343,6 @@ def verify_session(token: str | None) -> str | None:
         data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
         if int(data.get("exp", 0)) < int(time.time()):
             return None
-        user = data.get("u")
-        return user if get_account(user or "") else None
+        return data.get("u") or None
     except Exception:
         return None

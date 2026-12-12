@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import urllib.parse
 import urllib.request
@@ -100,9 +101,13 @@ def latex_to_cards(tex: str) -> str:
     return "# Candidate Profile (from LaTeX resume)\n\n" + out
 
 
+def _default_profile_dir() -> Path:
+    return Path("/tmp/applybot_data/profile") if os.environ.get("VERCEL") else (ROOT / "profile")
+
+
 def get_candidate_profile(profile_dir: Path | None = None) -> dict:
     """Return candidate resume/cards text, raw LaTeX if present, and sample status."""
-    pdir = Path(profile_dir) if profile_dir else (ROOT / "profile")
+    pdir = Path(profile_dir) if profile_dir else _default_profile_dir()
     cards_path = pdir / "cards.md"
     tex_path = pdir / "resume.tex"
     cfg_profile = ROOT / "config" / "profile.md"
@@ -129,7 +134,7 @@ def get_candidate_profile(profile_dir: Path | None = None) -> dict:
 
 def save_candidate_profile(text: str, filename: str = "", profile_dir: Path | None = None) -> dict:
     """Save the user's real resume (.tex LaTeX or Markdown/text) to profile/cards.md (and profile/resume.tex)."""
-    pdir = Path(profile_dir) if profile_dir else (ROOT / "profile")
+    pdir = Path(profile_dir) if profile_dir else _default_profile_dir()
     cards_path = pdir / "cards.md"
     tex_path = pdir / "resume.tex"
     pdir.mkdir(parents=True, exist_ok=True)

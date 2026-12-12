@@ -29,13 +29,18 @@ import auth_store as auth  # noqa: E402
 import packet as pkt  # noqa: E402
 import pitch_builder as pb  # noqa: E402
 import sweep as s  # noqa: E402
-from profile_bank import ProfileBank, build_index  # noqa: E402
+try:
+    from profile_bank import ProfileBank, build_index  # noqa: E402
+except ImportError:
+    ProfileBank = None  # type: ignore
+    build_index = None  # type: ignore
 
 ROOT = s.ROOT
 UI_DIR = ROOT / "ui"
-CACHE_DIR = s.DATA / "ui_cache"
-IDEAS_DIR = s.DATA / "ideas"
-PACKETS_DIR = ROOT / "out" / "packets"
+_WRITABLE_BASE = Path("/tmp/applybot_data") if os.environ.get("VERCEL") else s.DATA
+CACHE_DIR = _WRITABLE_BASE / "ui_cache"
+IDEAS_DIR = _WRITABLE_BASE / "ideas"
+PACKETS_DIR = (_WRITABLE_BASE / "packets") if os.environ.get("VERCEL") else (ROOT / "out" / "packets")
 
 STAGES = ("Inbox", "Shortlisted", "Finalized", "Skipped")
 TRACKER_STATUSES = ("To send", "Sent", "Replied", "Bounced")
@@ -61,6 +66,7 @@ AUTO_NVIDIA_CHAIN = (
 GROQ_CHAIN = tuple(f"groq:{m}" for m in s.GROQ_MODELS)
 PACKET_FILES = ("deck.pptx", "outreach.md", "deck_spec.json", "result.json", "deck.pdf")
 SESSION_COOKIE = "applybot_session"
+VAULT_COOKIE = "applybot_vault"
 
 _SCHEMA_LOCK = threading.Lock()
 _SCHEMA_READY = False
@@ -118,6 +124,8 @@ def _active_runs_log() -> Path:
 
 def _get_bank() -> ProfileBank | None:
     """Lazy-load ProfileBank for the active workspace (or default index)."""
+    if ProfileBank is None:
+        return None
     ws = _ws()
     idx_dir = ws["profile_index"] if ws else (ROOT / "data" / "profile_index")
     key = str(idx_dir)
@@ -834,15 +842,31 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
             return None
         c = SimpleCookie()
         c.load(cookie_hdr)
-        morsel = c.get(SESSION_COOKIE)
-        username = auth.verify_session(morsel.value if morsel else None)
-        return auth.get_account(username) if username else None
+        sess = c.get(SESSION_COOKIE)
+        vault = c.get(VAULT_COOKIE)
+        username = auth.verify_session(sess.value if sess else None)
+        if not username:
+            return None
+        acc = auth.get_account(username)
+        if not acc and vault:
+            restored = auth.restore_from_vault(vault.value)
+            if restored and restored["username"] == username:
+                acc = restored
+        return acc
 
-    def _cookie_header(self, username: str | None) -> tuple[str, str]:
-        if username:
-            tok = auth.sign_session(username)
-            return ("Set-Cookie", f"{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.SESSION_TTL_SECONDS}")
-        return ("Set-Cookie", f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+    def _auth_headers(self, acc: dict | None) -> list[tuple[str, str]]:
+        sec = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+        if acc:
+            tok = auth.sign_session(acc["username"])
+            vtok = auth.encrypt_vault(acc)
+            return [
+                ("Set-Cookie", f"{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.SESSION_TTL_SECONDS}{sec}"),
+                ("Set-Cookie", f"{VAULT_COOKIE}={vtok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.SESSION_TTL_SECONDS}{sec}"),
+            ]
+        return [
+            ("Set-Cookie", f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
+            ("Set-Cookie", f"{VAULT_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
+        ]
 
     def _bind_account(self, acc: dict) -> None:
         ws = auth.workspace_paths(acc["username"])
@@ -922,7 +946,7 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                     "authenticated": True,
                     "username": acc["username"],
                     "keys_masked": auth.mask_keys(acc.get("keys") or {}),
-                }, [self._cookie_header(acc["username"])])
+                }, self._auth_headers(acc))
                 return
             if path == "/api/auth/register":
                 acc = auth.create_account(body.get("username", ""), body.get("password", ""))
@@ -930,10 +954,10 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                     "authenticated": True,
                     "username": acc["username"],
                     "keys_masked": auth.mask_keys(acc.get("keys") or {}),
-                }, [self._cookie_header(acc["username"])])
+                }, self._auth_headers(acc))
                 return
             if path == "/api/auth/logout":
-                self._send_json(200, {"authenticated": False}, [self._cookie_header(None)])
+                self._send_json(200, {"authenticated": False}, self._auth_headers(None))
                 return
 
             acc = self._current_user()
@@ -958,19 +982,20 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                         "keys_masked": auth.mask_keys(updated.get("keys") or {}),
                         "notion_ok": notion_ok,
                         "notion_error": notion_err,
-                    })
+                    }, self._auth_headers(updated))
                 elif path == "/api/profile":
                     pdir = _active_profile_dir()
                     saved = pb.save_candidate_profile(body.get("text", ""), filename=body.get("filename", ""), profile_dir=pdir)
                     ws = _ws()
                     idx_dir = ws["profile_index"] if ws else (ROOT / "data" / "profile_index")
                     cards_p = ws["cards_md"] if ws else (ROOT / "profile" / "cards.md")
-                    try:
-                        build_index(cards_p, idx_dir)
-                        with _BANK_LOCK:
-                            _BANKS.pop(str(idx_dir), None)
-                    except Exception:
-                        pass
+                    if build_index is not None:
+                        try:
+                            build_index(cards_p, idx_dir)
+                            with _BANK_LOCK:
+                                _BANKS.pop(str(idx_dir), None)
+                        except Exception:
+                            pass
                     self._send_json(200, saved)
                 elif m := re.fullmatch(r"/api/jobs/([^/]+)/stage", path):
                     res = update_job_stage(

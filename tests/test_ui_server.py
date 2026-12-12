@@ -401,6 +401,24 @@ def test_auth_store_and_per_account_keys(tmp_path, monkeypatch):
     assert masked["GROQ_API_KEY"]["configured"] is True
     assert masked["GROQ_API_KEY"]["preview"].endswith("9999")
 
+    # Simulate Vercel cold start wiping local /tmp files and restoring from encrypted vault cookie
+    vault_tok = auth.encrypt_vault(updated)
+    (tmp_path / "data" / "accounts" / "alice.json").unlink()
+    assert auth.get_account("alice") is None
+    restored = auth.restore_from_vault(vault_tok)
+    assert restored is not None
+    assert restored["keys"]["GROQ_API_KEY"] == "gsk-999999"
+    assert auth.authenticate("alice", "secret123") is not None
+
+
+def test_vercel_entrypoint_imports_handler(monkeypatch):
+    import importlib.util
+    monkeypatch.setenv("VERCEL", "1")
+    spec = importlib.util.spec_from_file_location("vercel_entry", Path(__file__).resolve().parent.parent / "api" / "index.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert issubclass(mod.handler, ui.ApplyBotUIHandler)
+
 
 def test_http_server_auth_keys_and_state(tmp_path, monkeypatch):
     monkeypatch.setattr(auth, "ROOT", tmp_path)

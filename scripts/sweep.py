@@ -28,7 +28,7 @@ from profile_bank import ProfileBank  # noqa: E402
 from smoke import load_dotenv  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / "data"
+DATA = Path("/tmp/applybot_data") if os.environ.get("VERCEL") else (ROOT / "data")
 IDS = DATA / "notion_ids.json"
 SEEN = DATA / "seen.json"
 _CTX = threading.local()
