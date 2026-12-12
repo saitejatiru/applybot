@@ -67,6 +67,8 @@ GROQ_CHAIN = tuple(f"groq:{m}" for m in s.GROQ_MODELS)
 PACKET_FILES = ("deck.pptx", "outreach.md", "deck_spec.json", "result.json", "deck.pdf")
 SESSION_COOKIE = "applybot_session"
 VAULT_COOKIE = "applybot_vault"
+PROFILE_COOKIE = "applybot_prof"
+NOTION_PROFILE_TITLE = "ApplyBot Account Profile"
 
 _SCHEMA_LOCK = threading.Lock()
 _SCHEMA_READY = False
@@ -95,6 +97,10 @@ def _refresh_env() -> None:
 
 def _ws() -> dict[str, Path] | None:
     return getattr(_WS_CTX, "paths", None)
+
+
+def _current_username() -> str:
+    return getattr(_WS_CTX, "username", "") or ""
 
 
 def _active_ideas_dir() -> Path:
@@ -536,6 +542,7 @@ def generate_ideas_for_job(
         website=website,
         model_choice=model_choice,
         profile_dir=_active_profile_dir(),
+        username=_current_username(),
     )
     prev = load_saved_ideas(page_id) or {}
     if not regenerate and prev.get("selected_index"):
@@ -566,6 +573,7 @@ def build_packet_for_job(
         custom_idea=custom_idea,
         model_choice=model_choice,
         profile_dir=_active_profile_dir(),
+        username=_current_username(),
     )
     pkt.append_event(
         _active_runs_log(),
@@ -663,6 +671,7 @@ def get_full_state(username: str | None = None) -> dict:
     shortlist, tracker, attention, runs = [], [], [], []
     if has_notion:
         try:
+            _maybe_restore_profile_from_notion(acc_name=username)
             ids = ensure_ui_schema()
             shortlist = [parse_shortlist_row(r) for r in s.rows(ids["shortlist"])]
             tracker = [parse_tracker_row(r) for r in s.rows(ids["tracker"])]
@@ -681,12 +690,14 @@ def get_full_state(username: str | None = None) -> dict:
                 pass
         local_runs.reverse()
 
-    profile = pb.get_candidate_profile(_active_profile_dir())
+    profile = pb.get_candidate_profile(_active_profile_dir(), username=username or "")
     acc = auth.get_account(username) if username else None
     keys_masked = auth.mask_keys((acc or {}).get("keys") or {}) if acc else {}
 
     return {
         "username": username,
+        "candidate_name": profile["name"],
+        "profile_meta": profile.get("meta") or {},
         "shortlist": shortlist,
         "tracker": tracker,
         "attention": attention,
@@ -794,6 +805,117 @@ def start_background_task(task: str, account_keys: dict[str, str] | None = None)
     return dict(_RUN_STATE)
 
 
+def _apply_restored_profile(username: str, data: dict | None) -> None:
+    """Restore an account's workspace profile when cookie or Notion backup is newer."""
+    if not isinstance(data, dict):
+        return
+    ws = auth.workspace_paths(username)
+    pdir = ws["profile_dir"]
+    pdir.mkdir(parents=True, exist_ok=True)
+    current = pb.get_candidate_profile(pdir, username=username)
+    cur_ts = int((current.get("meta") or {}).get("updated_at") or 0)
+    incoming_ts = int(data.get("ts") or (data.get("m") or {}).get("updated_at") or 0)
+    if not current["is_sample"] and cur_ts >= incoming_ts:
+        return
+    meta = dict(data.get("m") or data.get("meta") or {})
+    if incoming_ts:
+        meta["updated_at"] = incoming_ts
+    tx = data.get("tx") or data.get("latex") or ""
+    cm = data.get("cm") or data.get("text") or ""
+    if meta:
+        (pdir / ".meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    if tx:
+        (pdir / "resume.tex").write_text(tx.strip() + "\n", encoding="utf-8")
+    if cm:
+        (pdir / "cards.md").write_text(cm.strip() + "\n", encoding="utf-8")
+    elif tx:
+        (pdir / "cards.md").write_text(pb.latex_to_cards(tx).strip() + "\n", encoding="utf-8")
+    if build_index is not None and (pdir / "cards.md").is_file() and not (ws["profile_index"] / "meta.json").is_file():
+        try:
+            build_index(pdir / "cards.md", ws["profile_index"])
+        except Exception:
+            pass
+
+
+def _find_notion_profile_page() -> str | None:
+    res = s.notion("POST", "search", {"query": NOTION_PROFILE_TITLE, "filter": {"value": "page", "property": "object"}})
+    for p in res.get("results", []):
+        if p.get("archived"):
+            continue
+        for prop in (p.get("properties") or {}).values():
+            if prop.get("type") == "title":
+                t = "".join(x.get("plain_text", "") for x in prop.get("title", []))
+                if t.strip() == NOTION_PROFILE_TITLE:
+                    return p["id"]
+    return None
+
+
+def _sync_profile_to_notion(username: str) -> None:
+    """Persist per-account LaTeX & metadata inside the account's own Notion workspace."""
+    if not s.get_env("NOTION_TOKEN") or not username:
+        return
+    try:
+        ids = ensure_ui_schema()
+        pdir = auth.workspace_paths(username)["profile_dir"]
+        prof = pb.get_candidate_profile(pdir, username=username)
+        if prof["is_sample"]:
+            return
+        payload = json.dumps({
+            "u": username,
+            "ts": int((prof.get("meta") or {}).get("updated_at") or int(time.time())),
+            "m": prof.get("meta") or {},
+            "tx": prof.get("latex") or "",
+            "cm": prof.get("text") or "",
+        }, ensure_ascii=False)
+        chunks = [payload[i:i + 1800] for i in range(0, min(len(payload), 1800 * 30), 1800)]
+        blocks = [{"object": "block", "type": "code", "code": {"language": "json", "rich_text": [{"type": "text", "text": {"content": ch}}]}} for ch in chunks]
+        page_id = _find_notion_profile_page()
+        if page_id:
+            existing = s.notion("GET", f"blocks/{page_id}/children?page_size=100").get("results", [])
+            for blk in existing:
+                try:
+                    s.notion("DELETE", f"blocks/{blk['id']}")
+                except Exception:
+                    pass
+            s.notion("PATCH", f"blocks/{page_id}/children", {"children": blocks})
+        else:
+            root_id = s.notion("GET", f"databases/{ids['tracker']}")["parent"]["page_id"]
+            s.notion("POST", "pages", {
+                "parent": {"type": "page_id", "page_id": root_id},
+                "properties": {"title": {"title": [{"text": {"content": NOTION_PROFILE_TITLE}}]}},
+                "children": blocks,
+            })
+    except Exception:
+        pass
+
+
+def _maybe_restore_profile_from_notion(acc_name: str | None = None) -> None:
+    """Restore per-account LaTeX/profile from that account's Notion page if local /tmp lacks it."""
+    uname = (acc_name or _current_username()).strip().lower()
+    if not uname or not s.get_env("NOTION_TOKEN"):
+        return
+    pdir = auth.workspace_paths(uname)["profile_dir"]
+    cur = pb.get_candidate_profile(pdir, username=uname)
+    if not cur["is_sample"] and cur.get("has_latex"):
+        return
+    try:
+        page_id = _find_notion_profile_page()
+        if not page_id:
+            return
+        children = s.notion("GET", f"blocks/{page_id}/children?page_size=100").get("results", [])
+        raw = "".join(
+            "".join(x.get("plain_text", "") for x in ((b.get("code") or {}).get("rich_text") or []))
+            for b in children if b.get("type") == "code"
+        )
+        if not raw:
+            return
+        data = json.loads(raw)
+        if (data.get("u") or "").strip().lower() == uname:
+            _apply_restored_profile(uname, data)
+    except Exception:
+        pass
+
+
 class ApplyBotUIHandler(BaseHTTPRequestHandler):
     """HTTP handler serving the static UI, auth endpoints, per-account keys, PPTX downloads, and APIs."""
 
@@ -844,28 +966,48 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
         c.load(cookie_hdr)
         sess = c.get(SESSION_COOKIE)
         vault = c.get(VAULT_COOKIE)
+        prof_c = c.get(PROFILE_COOKIE)
         username = auth.verify_session(sess.value if sess else None)
         if not username:
             return None
-        acc = auth.get_account(username)
-        if not acc and vault:
-            restored = auth.restore_from_vault(vault.value)
-            if restored and restored["username"] == username:
-                acc = restored
+        acc = auth.restore_from_vault(vault.value) if vault else auth.get_account(username)
+        if not acc or acc.get("username") != username:
+            acc = auth.get_account(username)
+        if acc and prof_c:
+            prof_data = auth.decrypt_profile_vault(prof_c.value, expected_username=username)
+            if prof_data:
+                _apply_restored_profile(username, prof_data)
         return acc
 
-    def _auth_headers(self, acc: dict | None) -> list[tuple[str, str]]:
+    def _profile_cookie_header(self, username: str | None) -> list[tuple[str, str]]:
+        sec = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+        if not username:
+            return [("Set-Cookie", f"{PROFILE_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}")]
+        pdir = auth.workspace_paths(username)["profile_dir"]
+        prof = pb.get_candidate_profile(pdir, username=username)
+        if prof["is_sample"]:
+            return []
+        ptok = auth.encrypt_profile_vault(username, prof)
+        if not ptok:
+            return []
+        return [("Set-Cookie", f"{PROFILE_COOKIE}={ptok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.SESSION_TTL_SECONDS}{sec}")]
+
+    def _auth_headers(self, acc: dict | None, include_profile: bool = True) -> list[tuple[str, str]]:
         sec = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
         if acc:
             tok = auth.sign_session(acc["username"])
             vtok = auth.encrypt_vault(acc)
-            return [
+            hdrs = [
                 ("Set-Cookie", f"{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.SESSION_TTL_SECONDS}{sec}"),
                 ("Set-Cookie", f"{VAULT_COOKIE}={vtok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={auth.SESSION_TTL_SECONDS}{sec}"),
             ]
+            if include_profile:
+                hdrs += self._profile_cookie_header(acc["username"])
+            return hdrs
         return [
             ("Set-Cookie", f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
             ("Set-Cookie", f"{VAULT_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
+            ("Set-Cookie", f"{PROFILE_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}"),
         ]
 
     def _bind_account(self, acc: dict) -> None:
@@ -873,10 +1015,12 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
         ws["base"].mkdir(parents=True, exist_ok=True)
         ws["profile_dir"].mkdir(parents=True, exist_ok=True)
         _WS_CTX.paths = ws
+        _WS_CTX.username = acc["username"]
         s.set_context(env=acc.get("keys") or {}, ids_path=ws["notion_ids"], seen_path=ws["seen"])
 
     def _unbind_account(self) -> None:
         _WS_CTX.paths = None
+        _WS_CTX.username = ""
         s.set_context(None)
 
     def do_GET(self) -> None:
@@ -909,7 +1053,8 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                 elif path == "/api/account/keys":
                     self._send_json(200, {"username": acc["username"], "keys_masked": auth.mask_keys(acc.get("keys") or {})})
                 elif path == "/api/profile":
-                    self._send_json(200, pb.get_candidate_profile(_active_profile_dir()))
+                    _maybe_restore_profile_from_notion(acc["username"])
+                    self._send_json(200, pb.get_candidate_profile(_active_profile_dir(), username=acc["username"]))
                 elif path == "/api/run/status":
                     self._send_json(200, dict(_RUN_STATE))
                 elif m := re.fullmatch(r"/api/jobs/([^/]+)/packet/([^/]+)", path):
@@ -975,6 +1120,8 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                         try:
                             ensure_ui_schema()
                             notion_ok = True
+                            _maybe_restore_profile_from_notion(updated["username"])
+                            _sync_profile_to_notion(updated["username"])
                         except Exception as exc:
                             notion_err = str(exc)
                     self._send_json(200, {
@@ -985,18 +1132,25 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                     }, self._auth_headers(updated))
                 elif path == "/api/profile":
                     pdir = _active_profile_dir()
-                    saved = pb.save_candidate_profile(body.get("text", ""), filename=body.get("filename", ""), profile_dir=pdir)
+                    saved = pb.save_candidate_profile(
+                        body.get("text", ""),
+                        filename=body.get("filename", ""),
+                        profile_dir=pdir,
+                        meta=body.get("meta") if isinstance(body.get("meta"), dict) else None,
+                        username=acc["username"],
+                    )
                     ws = _ws()
                     idx_dir = ws["profile_index"] if ws else (ROOT / "data" / "profile_index")
                     cards_p = ws["cards_md"] if ws else (ROOT / "profile" / "cards.md")
-                    if build_index is not None:
+                    if build_index is not None and cards_p.is_file():
                         try:
                             build_index(cards_p, idx_dir)
                             with _BANK_LOCK:
                                 _BANKS.pop(str(idx_dir), None)
                         except Exception:
                             pass
-                    self._send_json(200, saved)
+                    _sync_profile_to_notion(acc["username"])
+                    self._send_json(200, saved, self._profile_cookie_header(acc["username"]))
                 elif m := re.fullmatch(r"/api/jobs/([^/]+)/stage", path):
                     res = update_job_stage(
                         m.group(1),

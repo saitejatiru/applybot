@@ -485,3 +485,112 @@ def test_http_server_auth_keys_and_state(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_per_account_latex_meta_and_vercel_cold_start_restore(tmp_path, monkeypatch):
+    import shutil
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("APPLYBOT_SECRET", "vercel-test-secret")
+    monkeypatch.setattr(auth, "ROOT", tmp_path)
+    monkeypatch.setattr(auth, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(auth, "ACCOUNTS_DIR", tmp_path / "data" / "accounts")
+    monkeypatch.setattr(auth, "WORKSPACES_DIR", tmp_path / "data" / "workspaces")
+    monkeypatch.setattr(ui, "_SCHEMA_DBS", {"db-s"})
+    monkeypatch.setattr(ui, "_refresh_env", lambda: None)
+    monkeypatch.setattr(ui.s, "ensure_dbs", lambda: {"shortlist": "db-s", "tracker": "db-t", "attention": "db-a", "runs": "db-r"})
+    monkeypatch.setattr(ui.s, "rows", lambda db: [])
+    auth.ensure_default_accounts()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ui.ApplyBotUIHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    cj_sathwik = http.cookiejar.CookieJar()
+    cj_kanchi = http.cookiejar.CookieJar()
+    op_s = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj_sathwik))
+    op_k = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj_kanchi))
+    try:
+        # Login sathwik & kanchi separately
+        for op, uname in ((op_s, "sathwik"), (op_k, "kanchi")):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/auth/login",
+                data=json.dumps({"username": uname, "password": "123456"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with op.open(req) as r:
+                assert json.loads(r.read().decode())["username"] == uname
+
+        # Sathwik saves keys + LaTeX + account info
+        kreq = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/account/keys",
+            data=json.dumps({"keys": {"NVIDIA_API_KEY": "nvapi-sathwik-9999"}}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with op_s.open(kreq) as r:
+            assert json.loads(r.read().decode())["keys_masked"]["NVIDIA_API_KEY"]["configured"] is True
+
+        latex = r"""
+\documentclass{article}
+\begin{document}
+\textbf{\Huge Sathwik Nandala}
+\section{Experience}
+\resumeSubheading{GrowthCo}{2024--2026}{Product Manager}{Hyderabad}
+\resumeItem{Cut signup drop-off by 22% across mobile onboarding.}
+\end{document}
+"""
+        preq = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/profile",
+            data=json.dumps({
+                "text": latex,
+                "filename": "sathwik.tex",
+                "meta": {"full_name": "Sathwik Nandala", "email": "sathwik@example.com", "target_role": "APM"},
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with op_s.open(preq) as r:
+            prof = json.loads(r.read().decode())
+            assert prof["name"] == "Sathwik Nandala"
+            assert prof["has_latex"] is True
+            assert prof["meta"]["email"] == "sathwik@example.com"
+
+        # Kanchi remains isolated
+        with op_k.open(f"http://127.0.0.1:{port}/api/state") as r:
+            kst = json.loads(r.read().decode())
+            assert kst["username"] == "kanchi"
+            assert kst["nvidia_configured"] is False
+            assert kst["profile_is_sample"] is True
+            assert kst["candidate_name"] == "Kanchi"
+
+        # Simulate Vercel cold start wiping /tmp + re-running ensure_default_accounts()
+        shutil.rmtree(tmp_path / "data")
+        auth.ensure_default_accounts()
+
+        # Sathwik still has BOTH saved keys and saved LaTeX/profile on next request!
+        with op_s.open(f"http://127.0.0.1:{port}/api/state") as r:
+            sst = json.loads(r.read().decode())
+            assert sst["nvidia_configured"] is True
+            assert sst["profile_is_sample"] is False
+            assert sst["candidate_name"] == "Sathwik Nandala"
+
+        with op_s.open(f"http://127.0.0.1:{port}/api/profile") as r:
+            sprof = json.loads(r.read().decode())
+            assert sprof["has_latex"] is True
+            assert "Sathwik Nandala" in sprof["latex"]
+            assert sprof["meta"]["email"] == "sathwik@example.com"
+
+        # Rendered PPT uses Sathwik's account name rather than hardcoded name
+        spec = json.loads(json.dumps({
+            "feature_name": "Fast KYC", "company": "Groww", "exact_role": "PM", "month_year": "Dec 2026",
+            **{f"slide_{i:02d}": {"title": f"Slide {i} title."} for i in range(1, 11)},
+            "summary_lines": ["1", "2", "3"], "founder_outreach": "hi", "hr_outreach": "hi",
+        }))
+        out = tmp_path / "sathwik_deck.pptx"
+        pb.render_template_pptx(spec, out, candidate_name="Sathwik Nandala")
+        prs = Presentation(str(out))
+        assert prs.slides[0].shapes[8].text_frame.text == "Sathwik Nandala"
+    finally:
+        server.shutdown()
+        server.server_close()

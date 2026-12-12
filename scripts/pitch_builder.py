@@ -13,6 +13,7 @@ import html
 import json
 import os
 import re
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -105,12 +106,51 @@ def _default_profile_dir() -> Path:
     return Path("/tmp/applybot_data/profile") if os.environ.get("VERCEL") else (ROOT / "profile")
 
 
-def get_candidate_profile(profile_dir: Path | None = None) -> dict:
-    """Return candidate resume/cards text, raw LaTeX if present, and sample status."""
+def _extract_name_from_resume(tex: str, cards: str) -> str:
+    """Extract candidate display name from LaTeX headers or Markdown cards when present."""
+    for pat in (
+        r"\\name\{([^}]*)\}\{([^}]*)\}",
+        r"\\(?:Huge|LARGE|Large)[^}\n]*?(?:\\scshape|\\bfseries)?\s*([A-Z][A-Za-z.\- ]{2,45})",
+        r"\\textbf\{[^}]*?([A-Z][A-Za-z.\-]+(?:\s+[A-Z][A-Za-z.\-]+){1,3})\s*\}",
+    ):
+        m = re.search(pat, tex or "")
+        if m:
+            candidate = " ".join(g.strip() for g in m.groups() if g).strip()
+            candidate = re.sub(r"\\[a-zA-Z]+\s*", "", candidate).strip(" {}")
+            if 3 <= len(candidate) <= 50:
+                return candidate
+    for line in (cards or "").splitlines():
+        s_line = line.strip()
+        if s_line.startswith("# "):
+            candidate = s_line[2:].strip()
+            if 3 <= len(candidate) <= 50 and "sample" not in candidate.lower():
+                return candidate
+    return ""
+
+
+def get_candidate_profile(profile_dir: Path | None = None, username: str = "") -> dict:
+    """Return per-account candidate metadata, resume/cards text, raw LaTeX, and sample status."""
     pdir = Path(profile_dir) if profile_dir else _default_profile_dir()
     cards_path = pdir / "cards.md"
     tex_path = pdir / "resume.tex"
+    meta_path = pdir / ".meta.json"
+    legacy_meta = pdir / "meta.json"
     cfg_profile = ROOT / "config" / "profile.md"
+
+    meta = {"full_name": "", "email": "", "linkedin": "", "target_role": "", "bio": "", "filename": "", "updated_at": 0}
+    for candidate_meta in (meta_path, legacy_meta):
+        if candidate_meta.is_file():
+            try:
+                loaded = json.loads(candidate_meta.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    for k in ("full_name", "email", "linkedin", "target_role", "bio", "filename"):
+                        meta[k] = str(loaded.get(k) or "").strip()
+                    meta["updated_at"] = int(loaded.get("updated_at") or 0)
+                break
+            except (OSError, ValueError, TypeError):
+                pass
+
+    tex = tex_path.read_text(encoding="utf-8") if tex_path.is_file() else ""
     text = ""
     is_sample = True
     if cards_path.exists():
@@ -123,34 +163,78 @@ def get_candidate_profile(profile_dir: Path | None = None) -> dict:
         if "Current role and years of experience:\n" not in raw_cfg and len(raw_cfg) > 350:
             text = raw_cfg
             is_sample = False
+    if any(meta.get(k) for k in ("full_name", "email", "linkedin", "target_role", "bio")):
+        is_sample = False
+
+    name = meta["full_name"] or _extract_name_from_resume(tex, text) or (username.strip().title() if username.strip() else "Candidate")
+    contact_parts = [p for p in (name, meta["email"], meta["linkedin"]) if p]
+    contact_line = " | ".join(contact_parts) if len(contact_parts) > 1 else f"{name} | [Add confirmed email] | [Add LinkedIn/portfolio]"
+
     return {
-        "name": "Saiteja Tirunagari",
+        "name": name,
+        "contact_line": contact_line,
+        "meta": meta,
         "is_sample": is_sample,
         "text": text,
-        "has_latex": tex_path.is_file(),
-        "latex": tex_path.read_text(encoding="utf-8") if tex_path.is_file() else "",
+        "has_latex": bool(tex),
+        "latex": tex,
     }
 
 
-def save_candidate_profile(text: str, filename: str = "", profile_dir: Path | None = None) -> dict:
-    """Save the user's real resume (.tex LaTeX or Markdown/text) to profile/cards.md (and profile/resume.tex)."""
+def save_candidate_profile(
+    text: str = "",
+    filename: str = "",
+    profile_dir: Path | None = None,
+    meta: dict | None = None,
+    username: str = "",
+) -> dict:
+    """Save per-account resume (.tex LaTeX or Markdown) and profile metadata to the account workspace."""
     pdir = Path(profile_dir) if profile_dir else _default_profile_dir()
     cards_path = pdir / "cards.md"
     tex_path = pdir / "resume.tex"
+    meta_path = pdir / ".meta.json"
     pdir.mkdir(parents=True, exist_ok=True)
-    raw = text.strip()
-    if not raw:
-        raise ValueError("Profile text cannot be empty")
-    if is_latex_text(raw, filename):
-        tex_path.write_text(raw + "\n", encoding="utf-8")
-        cards_text = latex_to_cards(raw)
-    else:
-        cards_text = raw
-        if not re.search(r"^##\s+", cards_text, flags=re.M):
-            cards_text = "## Resume Overview\ntype: background\n" + cards_text
-    # Write cards.md last so its mtime is >= resume.tex for ProfileBank.uncarded_files
-    cards_path.write_text(cards_text.strip() + "\n", encoding="utf-8")
-    return get_candidate_profile(pdir)
+
+    cur = get_candidate_profile(pdir, username=username)["meta"]
+    new_meta = dict(cur)
+    if isinstance(meta, dict):
+        for k in ("full_name", "email", "linkedin", "target_role", "bio"):
+            if k in meta:
+                new_meta[k] = str(meta.get(k) or "").strip()
+    if filename:
+        new_meta["filename"] = str(filename).strip()
+    new_meta["updated_at"] = int(time.time())
+
+    raw = (text or "").strip()
+    if not raw and not any(new_meta.get(k) for k in ("full_name", "email", "linkedin", "target_role", "bio")) and not cards_path.exists():
+        raise ValueError("Profile resume text or account details cannot both be empty")
+
+    meta_path.write_text(json.dumps(new_meta, indent=2), encoding="utf-8")
+
+    if raw:
+        if is_latex_text(raw, filename):
+            tex_path.write_text(raw + "\n", encoding="utf-8")
+            cards_text = latex_to_cards(raw)
+        else:
+            cards_text = raw
+            if not re.search(r"^##\s+", cards_text, flags=re.M):
+                cards_text = "## Resume Overview\ntype: background\n" + cards_text
+        if not new_meta["full_name"]:
+            extracted = _extract_name_from_resume(raw if is_latex_text(raw, filename) else "", cards_text)
+            if extracted:
+                new_meta["full_name"] = extracted
+                meta_path.write_text(json.dumps(new_meta, indent=2), encoding="utf-8")
+        # Write cards.md last so its mtime is >= resume.tex for ProfileBank.uncarded_files
+        cards_path.write_text(cards_text.strip() + "\n", encoding="utf-8")
+    elif meta_notes := "\n".join(
+        f"{lbl}: {new_meta[k]}"
+        for k, lbl in (("full_name", "Name"), ("target_role", "Target role"), ("email", "Email"), ("linkedin", "Links"), ("bio", "Summary"))
+        if new_meta.get(k)
+    ):
+        if not cards_path.exists():
+            cards_path.write_text(f"## Account Profile\ntype: background\n{meta_notes}\n", encoding="utf-8")
+
+    return get_candidate_profile(pdir, username=username)
 
 
 # ---------------------------------------------------------------- Public Web Research (Step 1 Phase A)
@@ -419,6 +503,7 @@ def run_step1_research(
     website: str | None = None,
     model_choice: str | None = "auto",
     profile_dir: Path | None = None,
+    username: str = "",
 ) -> dict:
     """Run real web research + Step 1 synthesis (brief + 5 ranked ideas)."""
     company = detail.get("company") or ""
@@ -430,10 +515,16 @@ def run_step1_research(
         apply_link=detail.get("apply"),
         role=role,
     )
-    profile = get_candidate_profile(profile_dir)
+    profile = get_candidate_profile(profile_dir, username=username)
+    meta_bits = [
+        f"{k}: {profile['meta'][k]}"
+        for k in ("full_name", "target_role", "bio")
+        if (profile.get("meta") or {}).get(k)
+    ]
     resume_note = (
-        "REAL RESUME NOT PROVIDED YET — match to JD concepts without inventing candidate history."
-        if profile["is_sample"] else profile["text"][:3500]
+        ("REAL RESUME NOT PROVIDED YET — match to JD concepts without inventing candidate history.\n" + "\n".join(meta_bits)).strip()
+        if profile["is_sample"] or not profile["text"]
+        else ("\n".join(meta_bits) + "\n" + profile["text"][:3500]).strip()
     )
 
     ledger_lines = []
@@ -607,7 +698,7 @@ CRITICAL RULES:
     "skill_3": "JD SKILL 3 (<= 24 chars)",
     "result_3": "Verified result or [Verify from resume] (<= 55 chars)",
     "context_3": "Project / context (<= 55 chars)",
-    "contact_line": "Saiteja Tirunagari | [Add confirmed email] | [Add LinkedIn/portfolio]",
+    "contact_line": "[Candidate Name] | [Add confirmed email] | [Add LinkedIn/portfolio]",
     "notes": "Resume proof mapping and verification notes."
   },
   "summary_lines": [
@@ -687,7 +778,7 @@ def _set_shape_text(slide, shape_idx: int, text: str) -> None:
         tf.text = text
 
 
-def render_template_pptx(spec: dict, out_pptx: Path) -> dict:
+def render_template_pptx(spec: dict, out_pptx: Path, candidate_name: str = "") -> dict:
     """Populate templates/Recruiter_Product_Pitch_Master_Template.pptx with step-2 spec and run QA."""
     if not TEMPLATE_PPTX.is_file():
         raise FileNotFoundError(f"Template not found: {TEMPLATE_PPTX}")
@@ -698,6 +789,7 @@ def render_template_pptx(spec: dict, out_pptx: Path) -> dict:
     company = _clean_str(spec.get("company") or "", 45)
     exact_role = _clean_str(spec.get("exact_role") or "Product Manager", 55)
     month_year = _clean_str(spec.get("month_year") or datetime.now().strftime("%b %Y"), 20)
+    author_name = _clean_str(candidate_name or "Candidate", 50)
 
     s1, s2, s3, s4, s5, s6, s7, s8, s9, s10 = (spec[f"slide_{i:02d}"] for i in range(1, 11))
 
@@ -710,6 +802,7 @@ def render_template_pptx(spec: dict, out_pptx: Path) -> dict:
                 4: _clean_str(s1.get("title", ""), 85),
                 5: feature,
                 6: _clean_str(s1.get("promise", ""), 95),
+                8: author_name,
                 9: f"{exact_role}  •  {month_year}",
                 14: _clean_str(s1.get("step_1", ""), 42),
                 18: _clean_str(s1.get("step_2", ""), 42),
@@ -846,7 +939,7 @@ def render_template_pptx(spec: dict, out_pptx: Path) -> dict:
                 14: _clean_str(s10.get("skill_3", ""), 28).upper(),
                 15: _clean_str(s10.get("result_3", ""), 65),
                 16: _clean_str(s10.get("context_3", ""), 65),
-                18: _clean_str(s10.get("contact_line", "Saiteja Tirunagari"), 110),
+                18: _clean_str(s10.get("contact_line") or author_name, 110),
             },
             _clean_str(s10.get("notes", "")),
         ),
@@ -1007,6 +1100,7 @@ def run_step2_build_deck(
     model_choice: str | None = "auto",
     profile_dir: Path | None = None,
     run_review: bool = True,
+    username: str = "",
 ) -> dict:
     """Step 2: Generate the 10-slide spec, cross-review with a second model for brevity/clarity, and render PPTX."""
     chosen_idea = None
@@ -1014,11 +1108,26 @@ def run_step2_build_deck(
         idx = selected_index or step1_doc.get("selected_index") or 1
         chosen_idea = next((i for i in step1_doc["ideas"] if i.get("index") == idx), step1_doc["ideas"][0])
 
-    profile = get_candidate_profile(profile_dir)
-    resume_ctx = (
-        "MISSING — Use '[Verify from resume: ...]' placeholders on Slide 10; do NOT invent achievements."
-        if profile["is_sample"] else profile["text"][:3500]
-    )
+    profile = get_candidate_profile(profile_dir, username=username)
+    meta_bits = [
+        f"{k}: {profile['meta'][k]}"
+        for k in ("full_name", "email", "linkedin", "target_role", "bio")
+        if (profile.get("meta") or {}).get(k)
+    ]
+    if profile["is_sample"] or not profile["text"]:
+        resume_ctx = (
+            f"CANDIDATE NAME: {profile['name']}\n"
+            f"SUGGESTED CONTACT LINE: {profile['contact_line']}\n"
+            + ("\n".join(meta_bits) + "\n" if meta_bits else "")
+            + "RESUME MISSING — Use '[Verify from resume: ...]' placeholders for achievements on Slide 10; do NOT invent history."
+        )
+    else:
+        resume_ctx = (
+            f"CANDIDATE NAME: {profile['name']}\n"
+            f"CONTACT LINE: {profile['contact_line']}\n"
+            + ("\n".join(meta_bits) + "\n" if meta_bits else "")
+            + profile["text"][:3500]
+        )
     brief_ctx = json.dumps(step1_doc.get("research_brief")) if step1_doc else "No Step 1 brief yet"
     ledger_ctx = json.dumps((step1_doc or {}).get("evidence_ledger", [])[:15])
 
@@ -1050,7 +1159,7 @@ def run_step2_build_deck(
         except Exception as exc:
             review_info = {"status": "skipped", "reason": f"{type(exc).__name__}: {exc}", "generator_model": used_model}
 
-    rendered = render_template_pptx(spec, out_dir / "deck.pptx")
+    rendered = render_template_pptx(spec, out_dir / "deck.pptx", candidate_name=profile["name"])
 
     outreach_md = (
         f"# {rendered['company']} — {rendered['feature_name']}\n\n"
@@ -1066,6 +1175,7 @@ def run_step2_build_deck(
 
     result = {
         "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "candidate_name": profile["name"],
         "model": used_model,
         "review": review_info,
         "template_used": TEMPLATE_PPTX.name,

@@ -195,18 +195,28 @@
     <div class="modal-card">
       <div class="ideas-header">
         <div>
-          <h3>Your Resume (<code>.tex</code> LaTeX or Markdown)</h3>
-          <div class="muted" id="profile-status-note">Upload your LaTeX (.tex) resume or paste below. Parsed into <code>profile/cards.md</code> for Step 1 &amp; Slide 10.</div>
+          <h3>Account Profile &amp; Resume (<span id="profile-username"></span>)</h3>
+          <div class="muted" id="profile-status-note">Saved specifically for this account (metadata + <code>.tex</code> LaTeX / Markdown resume).</div>
         </div>
         <button id="btn-close-profile" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+      <div class="keys-grid" style="grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); margin-bottom: 10px;">
+        <div class="key-row"><label>Full Name</label><input id="prof-full-name" type="text" placeholder="Your name for Slide 1 &amp; Slide 10" /></div>
+        <div class="key-row"><label>Email</label><input id="prof-email" type="email" placeholder="you@example.com" /></div>
+        <div class="key-row"><label>LinkedIn / Portfolio</label><input id="prof-linkedin" type="text" placeholder="linkedin.com/in/..." /></div>
+        <div class="key-row"><label>Target Role</label><input id="prof-target-role" type="text" placeholder="Associate Product Manager" /></div>
+      </div>
+      <div class="key-row" style="margin-bottom: 10px;">
+        <label>Short Bio / Account Notes (optional)</label>
+        <input id="prof-bio" type="text" placeholder="Key themes, location preference, or highlights for pitches..." />
       </div>
       <div class="stop-gate-row">
         <input id="profile-file" type="file" accept=".tex,.md,.txt" />
         <button id="btn-upload-profile-file" class="btn btn-sm">Upload Selected File</button>
       </div>
-      <textarea id="profile-textarea" rows="13" placeholder="Upload a .tex LaTeX file above, or paste LaTeX / Markdown experience cards here..."></textarea>
+      <textarea id="profile-textarea" rows="11" placeholder="Upload a .tex LaTeX file above, or paste LaTeX / Markdown experience cards here..."></textarea>
       <div class="packet-actions" style="justify-content: flex-end;">
-        <button id="btn-save-profile" class="btn btn-primary">Save &amp; Rebuild Index</button>
+        <button id="btn-save-profile" class="btn btn-primary">Save Account Profile &amp; Rebuild Index</button>
       </div>
     </div>
   </div>

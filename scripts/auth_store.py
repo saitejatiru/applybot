@@ -14,6 +14,7 @@ import re
 import secrets
 import shutil
 import time
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -164,11 +165,13 @@ def create_account(username: str, password: str, initial_keys: dict[str, str] | 
         raise ValueError(f"Account '{clean}' already exists")
     salt, digest = hash_password(password)
     keys = {k: (initial_keys or {}).get(k, "").strip() for k in KEY_NAMES if (initial_keys or {}).get(k, "").strip()}
+    now_ts = int(time.time())
     record = {
         "username": clean,
         "salt": salt,
         "password_hash": digest,
         "keys": keys,
+        "keys_updated_at": now_ts if keys else 0,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -216,6 +219,7 @@ def update_account_keys(username: str, updates: dict[str, str]) -> dict:
         elif updates[k] == "":
             keys.pop(k, None)
     acc["keys"] = keys
+    acc["keys_updated_at"] = int(time.time())
     acc["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     _user_path(username).write_text(json.dumps(acc, indent=2), encoding="utf-8")
     return acc
@@ -248,6 +252,7 @@ def ensure_default_accounts() -> list[str]:
             "salt": salt,
             "password_hash": pw_hash,
             "keys": dict(init_keys),
+            "keys_updated_at": int(time.time()) if init_keys else 0,
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         path = _user_path(uname)
@@ -293,7 +298,13 @@ def encrypt_vault(acc: dict) -> str:
     key = hashlib.sha256(b"vault:" + _session_secret()).digest()
     nonce = secrets.token_bytes(12)
     payload = json.dumps(
-        {"u": acc["username"], "s": acc["salt"], "h": acc["password_hash"], "k": acc.get("keys") or {}},
+        {
+            "u": acc["username"],
+            "s": acc["salt"],
+            "h": acc["password_hash"],
+            "k": acc.get("keys") or {},
+            "ts": int(acc.get("keys_updated_at") or 0),
+        },
         separators=(",", ":"),
     ).encode("utf-8")
     ct = _xor_stream(payload, key, nonce)
@@ -322,18 +333,27 @@ def decrypt_vault(token: str | None) -> dict | None:
             "salt": data["s"],
             "password_hash": data["h"],
             "keys": data.get("k") or {},
+            "keys_updated_at": int(data.get("ts") or 0),
         }
     except Exception:
         return None
 
 
 def restore_from_vault(token: str | None) -> dict | None:
-    """Restore an account from a verified vault cookie if ephemeral /tmp was reset."""
+    """Restore or merge saved account keys from a verified vault cookie after ephemeral /tmp reset."""
     rec = decrypt_vault(token)
     if not rec:
         return None
     existing = get_account(rec["username"])
     if existing:
+        vault_keys = rec.get("keys") or {}
+        existing_keys = existing.get("keys") or {}
+        vault_ts = int(rec.get("keys_updated_at") or 0)
+        existing_ts = int(existing.get("keys_updated_at") or 0)
+        if (vault_keys and not existing_keys) or (vault_ts > existing_ts):
+            existing["keys"] = dict(vault_keys)
+            existing["keys_updated_at"] = max(vault_ts, 1 if vault_keys else 0)
+            _user_path(rec["username"]).write_text(json.dumps(existing, indent=2), encoding="utf-8")
         return existing
     path = _user_path(rec["username"])
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -342,6 +362,63 @@ def restore_from_vault(token: str | None) -> dict | None:
     ws["base"].mkdir(parents=True, exist_ok=True)
     ws["profile_dir"].mkdir(parents=True, exist_ok=True)
     return rec
+
+
+def _seal_compressed(purpose: bytes, obj: dict) -> str:
+    key = hashlib.sha256(purpose + _session_secret()).digest()
+    nonce = secrets.token_bytes(12)
+    raw = zlib.compress(json.dumps(obj, separators=(",", ":")).encode("utf-8"), level=9)
+    ct = _xor_stream(raw, key, nonce)
+    mac = hmac.new(key, nonce + ct, hashlib.sha256).digest()[:16]
+    return base64.urlsafe_b64encode(nonce + mac + ct).decode("ascii").rstrip("=")
+
+
+def _open_compressed(purpose: bytes, token: str | None) -> dict | None:
+    if not token:
+        return None
+    try:
+        key = hashlib.sha256(purpose + _session_secret()).digest()
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+        if len(raw) < 28:
+            return None
+        nonce, mac, ct = raw[:12], raw[12:28], raw[28:]
+        expected = hmac.new(key, nonce + ct, hashlib.sha256).digest()[:16]
+        if not hmac.compare_digest(mac, expected):
+            return None
+        return json.loads(zlib.decompress(_xor_stream(ct, key, nonce)).decode("utf-8"))
+    except Exception:
+        return None
+
+
+def encrypt_profile_vault(username: str, prof: dict) -> str:
+    """Compress & encrypt per-account LaTeX + metadata into <= 3800-char cookie token when possible."""
+    clean = username.strip().lower()
+    meta = dict(prof.get("meta") or {})
+    ts = int(meta.get("updated_at") or time.time())
+    full_obj = {
+        "u": clean,
+        "ts": ts,
+        "m": meta,
+        "tx": prof.get("latex") or "",
+        "cm": prof.get("text") or "",
+    }
+    tok = _seal_compressed(b"profile:", full_obj)
+    if len(tok) <= 3800:
+        return tok
+    # Fall back to metadata-only cookie if full LaTeX exceeds HTTP cookie size (Notion holds the full body)
+    meta_only = {"u": clean, "ts": ts, "m": meta}
+    tok_meta = _seal_compressed(b"profile:", meta_only)
+    return tok_meta if len(tok_meta) <= 3800 else ""
+
+
+def decrypt_profile_vault(token: str | None, expected_username: str | None = None) -> dict | None:
+    data = _open_compressed(b"profile:", token)
+    if not isinstance(data, dict):
+        return None
+    u = (data.get("u") or "").strip().lower()
+    if expected_username and u != expected_username.strip().lower():
+        return None
+    return data
 
 
 def verify_session(token: str | None) -> str | None:

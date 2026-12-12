@@ -1,6 +1,7 @@
 const state = {
   authenticated: false,
   username: null,
+  candidateName: '',
   keysMasked: {},
   authMode: 'login',
   shortlist: [],
@@ -68,6 +69,7 @@ function renderTopControls(data) {
   }
 
   state.profileIsSample = !!data.profile_is_sample;
+  if (data.candidate_name) state.candidateName = data.candidate_name;
   $('#btn-profile').textContent = state.profileIsSample ? 'Resume (Upload .tex)' : 'Resume ✓';
   if (data.username) {
     $('#user-badge').textContent = `@${data.username}`;
@@ -425,7 +427,7 @@ function buildSlideHtml(pkt, num) {
         <div>
           <div style="font-size:20px; font-weight:700; color:#5eead4; margin-bottom:8px;">${esc(feature)}</div>
           <div style="font-size:15px; opacity:0.9; margin-bottom:18px;">${esc(sd.promise)}</div>
-          <div style="font-size:13px; font-weight:700;">Saiteja Tirunagari</div>
+          <div style="font-size:13px; font-weight:700;">${esc(pkt.candidate_name || state.candidateName || state.username || 'Candidate')}</div>
           <div style="font-size:12px; opacity:0.75;">${esc(role)} · ${esc(monthYear)}</div>
         </div>
         <div class="ppt-card" style="display:flex; flex-direction:column; gap:8px;">
@@ -1057,19 +1059,41 @@ async function triggerRun(task) {
   }
 }
 
+function _readProfileMetaInputs() {
+  return {
+    full_name: ($('#prof-full-name')?.value || '').trim(),
+    email: ($('#prof-email')?.value || '').trim(),
+    linkedin: ($('#prof-linkedin')?.value || '').trim(),
+    target_role: ($('#prof-target-role')?.value || '').trim(),
+    bio: ($('#prof-bio')?.value || '').trim(),
+  };
+}
+
+function _fillProfileModal(prof) {
+  const meta = prof?.meta || {};
+  $('#profile-username').textContent = state.username ? `@${state.username}` : '';
+  if ($('#prof-full-name')) $('#prof-full-name').value = meta.full_name || prof?.name || '';
+  if ($('#prof-email')) $('#prof-email').value = meta.email || '';
+  if ($('#prof-linkedin')) $('#prof-linkedin').value = meta.linkedin || '';
+  if ($('#prof-target-role')) $('#prof-target-role').value = meta.target_role || '';
+  if ($('#prof-bio')) $('#prof-bio').value = meta.bio || '';
+  $('#profile-textarea').value = prof?.latex || prof?.text || '';
+}
+
 async function saveProfilePayload(text, filename = '') {
   const saved = await api('/api/profile', {
     method: 'POST',
-    body: JSON.stringify({ text, filename }),
+    body: JSON.stringify({ text, filename, meta: _readProfileMetaInputs() }),
   });
   state.profileIsSample = !!saved.is_sample;
+  if (saved.name) state.candidateName = saved.name;
   $('#btn-profile').textContent = state.profileIsSample ? 'Resume (Upload .tex)' : 'Resume ✓';
-  $('#profile-textarea').value = saved.text || '';
+  _fillProfileModal(saved);
   $('#profile-status-note').textContent = saved.has_latex
-    ? 'LaTeX (.tex) parsed into profile/cards.md & indexed! Slide 10 and Step 1 use these verified facts.'
-    : 'Resume saved & indexed!';
+    ? `Saved for @${state.username || 'account'}: LaTeX (.tex) parsed & profile synced.`
+    : `Saved account profile for @${state.username || 'account'}!`;
   if (state.selectedId) renderJobDetail(state.detailCache[state.selectedId] || state.shortlist.find((j) => j.id === state.selectedId));
-  toast(saved.has_latex ? 'Parsed LaTeX resume & rebuilt index!' : 'Saved resume & rebuilt index!');
+  toast(saved.has_latex ? `Saved LaTeX & profile for @${state.username || 'account'}!` : `Saved profile for @${state.username || 'account'}!`);
 }
 
 function bindEvents() {
@@ -1100,12 +1124,12 @@ function bindEvents() {
     $('#profile-modal').classList.remove('hidden');
     try {
       const prof = await api('/api/profile');
-      $('#profile-textarea').value = prof.latex || prof.text || '';
+      _fillProfileModal(prof);
       $('#profile-status-note').textContent = prof.is_sample
-        ? 'No real resume saved yet. Upload your .tex LaTeX file below (Slide 10 uses placeholders until uploaded).'
+        ? `No real resume saved for @${state.username || 'account'} yet. Add details or upload your .tex LaTeX file below.`
         : (prof.has_latex
-          ? 'LaTeX resume (.tex) loaded & parsed into profile/cards.md.'
-          : 'Real resume loaded — Slide 10 and Step 1 JD matching use this profile.');
+          ? `LaTeX resume (.tex) & profile loaded for @${state.username || 'account'}.`
+          : `Account profile loaded for @${state.username || 'account'}.`);
     } catch (err) {
       toast(`Failed loading profile: ${err.message}`, true);
     }
