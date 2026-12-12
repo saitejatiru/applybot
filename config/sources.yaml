@@ -22,7 +22,16 @@ ats_boards:
   - ashby:signoz
   - ashby:atlan
   - ashby:triomics
-remote_boards: [remotive, remoteok, himalayas, jobicy]
+  # Additional boards discovered via career-ops (Greenhouse, Ashby, SmartRecruiters, Workable)
+  - smartrecruiters:freshworks
+  - workable:huggingface
+  - greenhouse:vercel
+  - greenhouse:intercom
+  - greenhouse:twilio
+  - ashby:n8n
+  - ashby:supabase
+  - ashby:zapier
+remote_boards: [remotive, remoteok, himalayas, jobicy, weworkremotely, workingnomads, arbeitnow, hackernews]
 serpapi:
   max_searches_per_day: 6
   queries:

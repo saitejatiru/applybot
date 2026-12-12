@@ -25,7 +25,9 @@ def main() -> int:
     s.load_dotenv()
     dream = yaml.safe_load((ROOT / "config" / "dream.yaml").read_text())["companies"]
     ids = None if a.dry else s.ensure_dbs()
-    have = set() if a.dry else {s.text_of(r, "Dedup key") for r in s.rows(ids["shortlist"])}
+    existing = [] if a.dry else s.rows(ids["shortlist"])
+    have = {s.text_of(r, "Dedup key") for r in existing}
+    _, _, have_urls, _ = s._existing_dedup_state(existing)
     found = []
     for company in dream:
         try:
@@ -51,9 +53,14 @@ def main() -> int:
             found.append((company, title, link, key))
     print(f"{len(found)} recent headlines for {len(dream)} companies")
     added = 0
+    seen_keys, seen_urls = set(), set()
     for company, title, link, key in found:
-        if key in have:
+        canon_link = s.canonical_url_key(link)
+        if key in have or key in seen_keys or (canon_link and (canon_link in have_urls or canon_link in seen_urls)):
             continue
+        seen_keys.add(key)
+        if canon_link:
+            seen_urls.add(canon_link)
         if a.dry:
             print(f"  {company}: {title}")
             continue

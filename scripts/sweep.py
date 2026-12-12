@@ -24,6 +24,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import yaml  # noqa: E402
+from career_ops_sources import (  # noqa: E402
+    CAREER_OPS_BOARDS,
+    EXTRA_ATS_FETCHERS,
+    canonical_url_key,
+    job_canonical_urls,
+    strip_tracking_params,
+)
 from profile_bank import ProfileBank  # noqa: E402
 from smoke import load_dotenv  # noqa: E402
 
@@ -129,9 +136,11 @@ def when(v):
 
 
 def job(source, jid, company, title, location, link, text, posted, apply_link=None, kind="ats", website=None):
+    clean_link = strip_tracking_params(link or "") if link else ""
+    clean_apply = strip_tracking_params(apply_link or "") if apply_link else clean_link
     return {"key": f"{source}:{jid}", "source": source.split(":")[0], "company": (company or "").strip(),
-            "title": (title or "").strip(), "location": (location or "").strip(), "link": link,
-            "apply": apply_link or link, "text": plain(text), "posted": posted, "kind": kind,
+            "title": (title or "").strip(), "location": (location or "").strip(), "link": clean_link,
+            "apply": clean_apply or clean_link, "text": plain(text), "posted": posted, "kind": kind,
             "website": (website or "").strip() or None}
 
 
@@ -140,7 +149,8 @@ def job(source, jid, company, title, location, link, text, posted, apply_link=No
 NAMES = {"razorpaysoftwareprivatelimited": "Razorpay", "100ms": "100ms", "hevodata": "Hevo Data",
          "levelai": "Level AI", "observeai": "Observe.AI", "highradius": "HighRadius", "truefoundry": "TrueFoundry",
          "inmobi": "InMobi", "pocketfm": "Pocket FM", "fampay": "FamPay", "signoz": "SigNoz", "cred": "CRED",
-         "sarvam": "Sarvam AI"}
+         "sarvam": "Sarvam AI", "freshworks": "Freshworks", "huggingface": "Hugging Face", "vercel": "Vercel",
+         "intercom": "Intercom", "twilio": "Twilio", "n8n": "n8n", "supabase": "Supabase", "zapier": "Zapier"}
 
 KNOWN_WEBSITES = {
     "razorpay": "https://razorpay.com/",
@@ -173,12 +183,24 @@ KNOWN_WEBSITES = {
     "triomics": "https://triomics.com/",
     "wippi": "https://www.wippi.ai/",
     "leucine": "https://www.leucinetech.com/",
+    "freshworks": "https://www.freshworks.com/",
+    "hugging face": "https://huggingface.co/",
+    "huggingface": "https://huggingface.co/",
+    "vercel": "https://vercel.com/",
+    "intercom": "https://www.intercom.com/",
+    "twilio": "https://www.twilio.com/",
+    "n8n": "https://n8n.io/",
+    "supabase": "https://supabase.com/",
+    "zapier": "https://zapier.com/",
 }
 
 _JOB_BOARD_HOSTS = (
     "greenhouse.io", "lever.co", "ashbyhq.com", "remotive.com", "remoteok.com",
     "himalayas.app", "jobicy.com", "linkedin.com", "workday", "myworkdayjobs",
     "news.google.com", "google.com", "indeed.com", "naukri.com", "wellfound.com",
+    "smartrecruiters.com", "workable.com", "recruitee.com", "weworkremotely.com",
+    "workingnomads.com", "arbeitnow.com", "news.ycombinator.com", "ycombinator.com",
+    "dover.com", "rippling.com", "gem.com",
 )
 
 
@@ -250,7 +272,28 @@ def ats(board: str):
         return [job(board, j["id"], name, j["title"], j.get("location"), j["jobUrl"],
                     j.get("descriptionPlain") or j.get("descriptionHtml"), when(j.get("publishedAt")),
                     j.get("applyUrl"), website=site) for j in d["jobs"]]
+    if kind in EXTRA_ATS_FETCHERS:
+        return EXTRA_ATS_FETCHERS[kind](
+            slug, name=name, site=site, job_fn=job, fetch_fn=fetch, get_json_fn=get_json,
+            when_fn=when, title_ok_re=TITLE_OK, title_block_re=TITLE_BLOCK,
+        )
     raise RuntimeError(f"unknown board type {kind}")
+
+
+def weworkremotely():
+    return CAREER_OPS_BOARDS["weworkremotely"](job_fn=job, fetch_fn=fetch, when_fn=when)
+
+
+def workingnomads():
+    return CAREER_OPS_BOARDS["workingnomads"](job_fn=job, get_json_fn=get_json, when_fn=when)
+
+
+def arbeitnow():
+    return CAREER_OPS_BOARDS["arbeitnow"](job_fn=job, get_json_fn=get_json, when_fn=when)
+
+
+def hackernews():
+    return CAREER_OPS_BOARDS["hackernews"](job_fn=job, get_json_fn=get_json, when_fn=when, title_ok_re=TITLE_OK)
 
 
 def remotive():
@@ -332,8 +375,94 @@ def serpapi(cfg: dict, fail):
 # ---------------------------------------------------------------- rules
 
 def norm(company: str, title: str) -> str:
-    c = re.sub(r"\b(pvt|private|limited|ltd|inc|technologies|software|llp)\b", "", company.lower())
+    c = re.sub(r"\b(pvt|private|limited|ltd|inc|llc|llp|corp|corporation|gmbh|technologies|software|solutions)\b", "", company.lower())
     return re.sub(r"[^a-z0-9]", "", c) + "|" + re.sub(r"[^a-z0-9]", "", title.lower())
+
+
+def _dedup_source_names(items: list[str]) -> list[str]:
+    """Preserve source order while removing duplicate entries case-insensitively."""
+    out, seen_names = [], set()
+    for raw in items:
+        s = (raw or "").strip()
+        if not s:
+            continue
+        k = s.lower()
+        if k not in seen_names:
+            seen_names.add(k)
+            out.append(s)
+    return out
+
+
+def _dedup_fetched_jobs(jobs: list[dict], cfg: dict) -> tuple[list[dict], dict[str, int]]:
+    """Filter fetched jobs and drop duplicates by key, normalized (company, title), and canonical URL."""
+    dropped: dict[str, int] = {}
+    kept: list[dict] = []
+    taken_keys: set[str] = set()
+    taken_names: set[str] = set()
+    taken_urls: set[str] = set()
+    for j in jobs:
+        why = passes(j, cfg)
+        if why is None:
+            k = (j.get("key") or "").strip()
+            n = norm(j.get("company") or "", j.get("title") or "")
+            urls = job_canonical_urls(j)
+            if (k and k in taken_keys) or n in taken_names or (urls & taken_urls):
+                why = "same job twice"
+            else:
+                if k:
+                    taken_keys.add(k)
+                taken_names.add(n)
+                taken_urls.update(urls)
+                kept.append(j)
+                continue
+        dropped[why] = dropped.get(why, 0) + 1
+    return kept, dropped
+
+
+def _notion_url_of(row: dict, prop: str) -> str:
+    p = (row.get("properties") or {}).get(prop, {})
+    return (p.get("url") or "").strip() if p.get("type") == "url" else ""
+
+
+def _existing_dedup_state(existing: list[dict]) -> tuple[set[str], set[str], set[str], dict[str, int]]:
+    """Extract Notion dedup keys, normalized names, canonical URLs, and per-company counts."""
+    have_keys = {text_of(r, "Dedup key") for r in existing if text_of(r, "Dedup key")}
+    have_names: set[str] = set()
+    have_urls: set[str] = set()
+    per_company: dict[str, int] = {}
+    for r in existing:
+        company, _, title = text_of(r, "Name").partition(" · ")
+        if not title:
+            company = text_of(r, "Company") or company
+            title = text_of(r, "Role") or title
+        have_names.add(norm(company, title))
+        if company:
+            per_company[company.lower()] = per_company.get(company.lower(), 0) + 1
+        for prop in ("Link", "Apply"):
+            cu = canonical_url_key(_notion_url_of(r, prop))
+            if cu:
+                have_urls.add(cu)
+    return have_keys, have_names, have_urls, per_company
+
+
+def _filter_fresh_jobs(kept: list[dict], existing: list[dict], seen: dict[str, str]) -> tuple[list[dict], dict[str, int]]:
+    """Return unseen non-duplicate jobs along with existing per-company shortlist counts."""
+    have_keys, have_names, have_urls, per_company = _existing_dedup_state(existing)
+    fresh: list[dict] = []
+    for j in kept:
+        k = (j.get("key") or "").strip()
+        n = norm(j.get("company") or "", j.get("title") or "")
+        urls = job_canonical_urls(j)
+        if (
+            (k and k in have_keys)
+            or n in have_names
+            or bool(urls & have_urls)
+            or (k and k in seen)
+            or any(f"url:{u}" in seen for u in urls)
+        ):
+            continue
+        fresh.append(j)
+    return fresh, per_company
 
 
 def passes(j: dict, cfg: dict) -> str | None:
@@ -345,8 +474,8 @@ def passes(j: dict, cfg: dict) -> str | None:
     if j["kind"] == "ats" or j["source"] == "serpapi":
         if not (INDIA.search(j["location"]) or re.search(r"remote|anywhere", j["location"], re.I)):
             return "geo"
-        if re.search(r"remote", j["location"], re.I) and re.search(r"\b(us|usa|united states|europe|uk)\b", j["location"], re.I) \
-                and not INDIA.search(j["location"]):
+        if re.search(r"remote", j["location"], re.I) and re.search(r"\b(us|usa|united states|europe|uk|amer|emea|latam|canada|australia)\b", j["location"], re.I) \
+                and not INDIA.search(j["location"]) and not OPEN_REMOTE.search(j["location"]):
             return "geo"
     if j["posted"] and (NOW - j["posted"]).days > cfg["max_age_days"]["ats" if j["kind"] == "ats" else "search"]:
         return "old"
@@ -576,8 +705,13 @@ def main() -> int:
         failures.append((name, source, error))
 
     jobs, counts = [], {}
-    sources = [(b, lambda b=b: ats(b)) for b in cfg["ats_boards"] + a.extra_board]
-    sources += [(n, globals()[n]) for n in cfg["remote_boards"]]
+    ats_list = _dedup_source_names(list(cfg.get("ats_boards") or []) + list(a.extra_board or []))
+    remote_list = _dedup_source_names(list(cfg.get("remote_boards") or []))
+    sources = [(b, lambda b=b: ats(b)) for b in ats_list]
+    for n in remote_list:
+        fn = globals().get(n) or CAREER_OPS_BOARDS.get(n)
+        if fn:
+            sources.append((n, fn if n in globals() else (lambda fn=fn: fn(job_fn=job, fetch_fn=fetch, get_json_fn=get_json, when_fn=when, title_ok_re=TITLE_OK))))
     if not a.no_serp:
         sources += [("serpapi", lambda: serpapi(cfg["serpapi"], fail))]
     for name, fn in sources:
@@ -589,17 +723,7 @@ def main() -> int:
             fail(f"Source failed: {name}", name, f"{type(e).__name__}: {e}")
     print("fetched:", counts)
 
-    dropped, kept, taken = {}, [], set()
-    for j in jobs:
-        why = passes(j, cfg)
-        n = norm(j["company"], j["title"])
-        if why is None and n in taken:
-            why = "same job twice"
-        if why:
-            dropped[why] = dropped.get(why, 0) + 1
-        else:
-            taken.add(n)
-            kept.append(j)
+    kept, dropped = _dedup_fetched_jobs(jobs, cfg)
     print(f"{len(jobs)} fetched, {len(kept)} pass the rules; dropped: {dropped}")
 
     bank = ProfileBank.load()
@@ -618,17 +742,11 @@ def main() -> int:
 
     ids = ensure_dbs()
     existing = rows(ids["shortlist"])
-    have_keys = {text_of(r, "Dedup key") for r in existing}
-    have_names, per_company = set(), {}
-    for r in existing:
-        company, _, title = text_of(r, "Name").partition(" · ")
-        have_names.add(norm(company, title))
-        per_company[company.lower()] = per_company.get(company.lower(), 0) + 1
     todays = sum(1 for r in existing if ((r["properties"].get("Added") or {}).get("date") or {}).get("start") == TODAY)
     room = max(0, cfg["shortlist_size"] - todays)
-    seen = json.loads(SEEN.read_text()) if SEEN.exists() else {}
-    fresh = [j for j in kept if j["key"] not in have_keys and norm(j["company"], j["title"]) not in have_names
-             and j["key"] not in seen]
+    seen_path = active_seen_path()
+    seen = json.loads(seen_path.read_text()) if seen_path.exists() else {}
+    fresh, per_company = _filter_fresh_jobs(kept, existing, seen)
     print(f"{len(existing)} already on the shortlist ({todays} added today); room for {room}; {len(fresh)} new candidates")
 
     # screen a few more than needed, then rank
@@ -656,12 +774,15 @@ def main() -> int:
             continue
         if not j["screen"].get("suitable"):
             seen[j["key"]] = TODAY
+            for cu in job_canonical_urls(j):
+                seen[f"url:{cu}"] = TODAY
             continue
         j["rc"] = reply_chance(j, j["screen"])
         per_company[c] = per_company.get(c, 0) + 1
         screened.append(j)
         print(f"  screened {len(screened)}: {j['rc']['total']} {j['company']} · {j['title']}", flush=True)
-    SEEN.write_text(json.dumps(seen, indent=1))
+    seen_path.parent.mkdir(parents=True, exist_ok=True)
+    seen_path.write_text(json.dumps(seen, indent=1))
 
     picks = sorted(screened, key=lambda j: j["rc"]["total"], reverse=True)[:room]
     events = [("sweep_finished", "sweep", len(jobs))]
