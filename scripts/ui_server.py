@@ -64,8 +64,6 @@ MODEL_OPTIONS = [
 AUTO_NVIDIA_CHAIN = (
     "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
     "nvidia:nvidia/nemotron-3-ultra-550b-a55b",
-    "nvidia:mistralai/mistral-large-4-1t-a52b",
-    "nvidia:moonshotai/kimi-k3.1-pro",
 )
 GROQ_CHAIN = tuple(f"groq:{m}" for m in s.GROQ_MODELS)
 PACKET_FILES = ("deck.pptx", "outreach.md", "deck_spec.json", "result.json", "deck.pdf")
@@ -554,11 +552,11 @@ def call_llm_json(
     if not candidates:
         raise RuntimeError("No LLM API key configured for this account (open API Keys to add NVIDIA or Groq key)")
 
-    req_timeout = timeout or (22 if os.environ.get("VERCEL") else 40)
+    req_timeout = timeout or (36 if os.environ.get("VERCEL") else 45)
     started = time.monotonic()
     last_err = "No model succeeded"
     for spec in candidates:
-        if os.environ.get("VERCEL") and (time.monotonic() - started) > 42.0:
+        if os.environ.get("VERCEL") and (time.monotonic() - started) > 48.0:
             break
         provider, model_id = spec.split(":", 1)
         url = NVIDIA_URL if provider == "nvidia" else GROQ_URL
@@ -675,8 +673,9 @@ def build_packet_for_job(
     model_choice: str | None = "auto",
     selected_index: int | None = None,
     custom_idea: str | None = None,
+    run_review: bool = False,
 ) -> dict:
-    """Step 2: Build the 10-slide editable PPTX, cross-review with a second model, and render."""
+    """Step 2: Build the 10-slide editable PPTX and render."""
     detail = get_job_detail(page_id)
     ideas_doc = load_saved_ideas(page_id)
     if selected_index is not None and ideas_doc:
@@ -692,6 +691,7 @@ def build_packet_for_job(
         custom_idea=custom_idea,
         model_choice=model_choice,
         profile_dir=_active_profile_dir(),
+        run_review=run_review,
         username=_current_username(),
     )
     pkt.append_event(

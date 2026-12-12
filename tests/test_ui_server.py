@@ -369,13 +369,16 @@ def test_two_step_shortlist_and_template_deck_build(tmp_path, monkeypatch):
     assert len(step1_res["ideas_doc"]["ideas"]) == 5
     assert step1_res["packet"] is None
 
-    # Step 2: Pick idea #1 & build 10-slide PPTX + second-model review
+    # Step 2: Pick idea #1 & build 10-slide PPTX (2nd review skipped by default)
     step2_res = ui.select_idea_for_job("page-xyz", 1, finalize=True, build_deck=True)
     assert step2_res["stage"] == "Finalized"
     assert step2_res["packet"] is not None
-    assert step2_res["packet"]["review"]["status"] == "completed"
-    assert step2_res["packet"]["review"]["verdict"] == "REFINED"
-    assert step2_res["packet"]["review"]["reviewer_model"] != step2_res["packet"]["model"]
+    assert step2_res["packet"]["review"]["status"] == "skipped"
+    # Optional manual review endpoint still works when explicitly invoked
+    reviewed = ui.review_packet_for_job("page-xyz")
+    assert reviewed["review"]["status"] == "completed"
+    assert reviewed["review"]["verdict"] == "REFINED"
+    assert reviewed["review"]["reviewer_model"] != reviewed["model"]
     prs = Presentation(str(tmp_path / "packets" / "page-xyz" / "deck.pptx"))
     assert prs.slides[1].shapes[8].text_frame.text.strip() == "Key gate precedes live audio test."
 

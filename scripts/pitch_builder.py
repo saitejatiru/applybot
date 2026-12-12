@@ -1138,10 +1138,10 @@ def run_step2_build_deck(
     custom_idea: str | None = None,
     model_choice: str | None = "auto",
     profile_dir: Path | None = None,
-    run_review: bool = True,
+    run_review: bool = False,
     username: str = "",
 ) -> dict:
-    """Step 2: Generate the 10-slide spec, cross-review with a second model for brevity/clarity, and render PPTX."""
+    """Step 2: Generate the 10-slide spec (optional review if explicitly enabled) and render PPTX."""
     started = time.monotonic()
     chosen_idea = None
     if step1_doc and step1_doc.get("ideas"):

@@ -769,22 +769,6 @@ function mergeUpdatedJob(updated) {
   }
 }
 
-async function _maybeRunDeferredReview(id, packetInfo) {
-  if (!packetInfo || packetInfo.review?.status !== 'deferred') return;
-  const cur = state.detailCache[id] || state.shortlist.find((j) => j.id === id);
-  try {
-    const refined = await api(`/api/jobs/${encodeURIComponent(id)}/review`, {
-      method: 'POST',
-      body: JSON.stringify({ job_card: cur, ideas_doc: cur?.ideas_doc, deck_spec: packetInfo.deck_spec }),
-    });
-    const latest = state.detailCache[id] || state.shortlist.find((j) => j.id === id);
-    mergeUpdatedJob({ ...latest, has_packet: true, packet: refined });
-    toast('Second-model clarity review complete & PPTX updated!');
-  } catch {
-    // keep the already-built PPTX cleanly
-  }
-}
-
 async function handleShortlist(id) {
   state.busyIds.add(id);
   const website = $('#input-website')?.value?.trim() || null;
@@ -878,7 +862,6 @@ async function handlePickIdea(id, index, buildDeck, customIdea) {
     delete state.buildingIdeaIndex[id];
     mergeUpdatedJob(updated);
     toast(buildDeck ? `Step 2 complete: 10-slide PPTX ready for Idea #${index}!` : `Picked Idea #${index} & finalized`);
-    if (buildDeck && updated.packet) _maybeRunDeferredReview(id, updated.packet);
   } catch (err) {
     state.packetBusyIds.delete(id);
     delete state.buildingIdeaIndex[id];
@@ -908,7 +891,6 @@ async function handleBuildPacket(id, selectedIndex = null, customIdea = null) {
     const updated = { ...(state.detailCache[id] || state.shortlist.find((j) => j.id === id)), has_packet: true, packet: packetInfo };
     mergeUpdatedJob(updated);
     toast('Built 10-slide editable PPTX & outreach messages!');
-    _maybeRunDeferredReview(id, packetInfo);
   } catch (err) {
     state.packetBusyIds.delete(id);
     delete state.buildingIdeaIndex[id];
