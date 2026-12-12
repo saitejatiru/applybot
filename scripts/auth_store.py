@@ -228,28 +228,41 @@ def list_accounts() -> list[str]:
     return sorted(p.stem for p in d.glob("*.json"))
 
 
-def ensure_default_accounts() -> list[tuple[str, str]]:
-    """Ensure starter accounts exist on first boot; returns any newly generated (user, password) pairs."""
-    created: list[tuple[str, str]] = []
-    if not list_accounts():
-        teja_pw = secrets.token_urlsafe(10)
-        sathwik_pw = secrets.token_urlsafe(10)
-        dotenv_keys = _read_dotenv_keys()
-        create_account("teja", teja_pw, initial_keys=dotenv_keys)
-        _seed_teja_workspace(workspace_paths("teja"))
-        create_account("sathwik", sathwik_pw, initial_keys={})
-        created = [("teja", teja_pw), ("sathwik", sathwik_pw)]
-        creds_file = _accounts_dir() / "CREDENTIALS.txt"
-        creds_file.write_text(
-            "ApplyBot Local Login Credentials (git-ignored — keep private)\n"
-            + "\n".join(f"  username: {u}   password: {p}" for u, p in created)
-            + "\n",
-            encoding="utf-8",
-        )
+SEEDED_ACCOUNTS = {
+    "teja": ("b6cb96341248f5e41e0c66f9ccbe5871", "68d5e057f2a6f4320aac405235e4c29c80cb3c68509d85b8d9469185428fb406"),
+    "sathwik": ("64e5554ad9b337d85359cca4b3c069db", "411b1beb638fa6e33ae73f1e72aaccc7a21d962f321139807baff7946c49ef82"),
+    "kanchi": ("e038054d3b20c21a7065132439b95860", "e8eb4afd86e8cab30e5ffda3f85eeaa2e8267b90746abac18f1b24d96131b2ec"),
+}
+
+
+def ensure_default_accounts() -> list[str]:
+    """Ensure the 3 configured accounts (teja, sathwik, kanchi) exist without overwriting saved keys."""
+    created: list[str] = []
+    dotenv_keys = _read_dotenv_keys()
+    for uname, (salt, pw_hash) in SEEDED_ACCOUNTS.items():
+        if get_account(uname) is not None:
+            continue
+        init_keys = dotenv_keys if uname == "teja" else {}
+        record = {
+            "username": uname,
+            "salt": salt,
+            "password_hash": pw_hash,
+            "keys": dict(init_keys),
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        path = _user_path(uname)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record, indent=2), encoding="utf-8")
         try:
-            os.chmod(creds_file, 0o600)
+            os.chmod(path, 0o600)
         except OSError:
             pass
+        ws = workspace_paths(uname)
+        ws["base"].mkdir(parents=True, exist_ok=True)
+        ws["profile_dir"].mkdir(parents=True, exist_ok=True)
+        if uname == "teja":
+            _seed_teja_workspace(ws)
+        created.append(uname)
     return created
 
 

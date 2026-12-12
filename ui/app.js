@@ -1019,7 +1019,7 @@ async function checkAuthAndBoot() {
     } else {
       state.authenticated = false;
       $('#auth-hint').textContent = (me.accounts || []).length
-        ? `Existing accounts: ${me.accounts.join(', ')} (starter passwords in data/accounts/CREDENTIALS.txt)`
+        ? `Available accounts: ${me.accounts.join(', ')}`
         : 'Create an account to get started.';
       $('#auth-overlay').classList.remove('hidden');
     }

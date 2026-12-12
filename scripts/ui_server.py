@@ -1080,7 +1080,7 @@ def main() -> int:
     s.load_dotenv()
     created = auth.ensure_default_accounts()
     if created:
-        print(f"Starter login credentials saved to data/accounts/CREDENTIALS.txt for: {', '.join(u for u, _ in created)}", flush=True)
+        print(f"Seeded starter accounts: {', '.join(created)}", flush=True)
     server = ThreadingHTTPServer((a.host, a.port), ApplyBotUIHandler)
     print(f"ApplyBot UI running at http://{a.host}:{a.port}", flush=True)
     try:

@@ -389,6 +389,11 @@ def test_auth_store_and_per_account_keys(tmp_path, monkeypatch):
     acc = auth.create_account("alice", "secret123", initial_keys={"NVIDIA_API_KEY": "nvapi-123456"})
     assert acc["username"] == "alice"
     assert auth.authenticate("alice", "secret123") is not None
+
+    # Verify default accounts seeding (teja, sathwik, kanchi)
+    auth.ensure_default_accounts()
+    for uname in ("Teja", "sathwik", "Kanchi"):
+        assert auth.authenticate(uname, "123456") is not None
     assert auth.authenticate("alice", "wrongpass") is None
 
     tok = auth.sign_session("alice")
@@ -409,6 +414,11 @@ def test_auth_store_and_per_account_keys(tmp_path, monkeypatch):
     assert restored is not None
     assert restored["keys"]["GROQ_API_KEY"] == "gsk-999999"
     assert auth.authenticate("alice", "secret123") is not None
+
+    # Verify default accounts seeding (teja, sathwik, kanchi)
+    auth.ensure_default_accounts()
+    for uname in ("Teja", "sathwik", "Kanchi"):
+        assert auth.authenticate(uname, "123456") is not None
 
 
 def test_vercel_entrypoint_imports_handler(monkeypatch):
