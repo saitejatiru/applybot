@@ -236,6 +236,20 @@ def test_direct_ui_store_works_without_notion(tmp_path, monkeypatch):
             trk = json.loads(r.read().decode())
             assert trk["company"] == "Sarvam AI"
             assert trk["status"] == "Sent"
+
+        # Simulate cold Vercel /tmp wipe -> /api/jobs/hydrate restores cached UI jobs cleanly
+        shutil.rmtree(tmp_path / "data" / "workspaces" / "sathwik")
+        hreq = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/jobs/hydrate",
+            data=json.dumps({"shortlist": [card], "tracker": [trk]}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(hreq) as r:
+            hres = json.loads(r.read().decode())
+            assert hres["restored"] == 1
+            assert len(hres["shortlist"]) == 1
+            assert hres["shortlist"][0]["company"] == "Sarvam AI"
     finally:
         server.shutdown()
         server.server_close()

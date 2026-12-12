@@ -133,7 +133,11 @@ function renderJobList() {
   const container = $('#job-list');
   const jobs = filteredJobs();
   if (!jobs.length) {
-    container.innerHTML = `<div class="empty-state">${state.shortlist.length ? 'No jobs match the current filter.' : 'No jobs fetched yet. Click <strong>Run Sweep</strong> above to fetch curated jobs directly into the UI.'}</div>`;
+    container.innerHTML = state.shortlist.length
+      ? `<div class="empty-state">No jobs match the current filter.</div>`
+      : `<div class="empty-state">No jobs saved in this session yet.<div style="margin-top:10px;"><button id="btn-empty-sweep" class="btn btn-primary btn-sm">Fetch Curated Jobs Now</button></div></div>`;
+    const btnEmpty = $('#btn-empty-sweep');
+    if (btnEmpty) btnEmpty.addEventListener('click', () => triggerRun('sweep'));
     return;
   }
   container.innerHTML = jobs
@@ -971,6 +975,32 @@ function renderOps() {
   }
 }
 
+function _cacheKey(user) {
+  return `applybot_ui_cache_v1_${user || ''}`;
+}
+
+function _saveLocalUiCache() {
+  if (!state.username) return;
+  try {
+    localStorage.setItem(_cacheKey(state.username), JSON.stringify({
+      shortlist: (state.shortlist || []).slice(0, 60),
+      tracker: (state.tracker || []).slice(0, 60),
+    }));
+  } catch {
+    // ignore storage quota
+  }
+}
+
+function _loadLocalUiCache() {
+  if (!state.username) return null;
+  try {
+    const raw = localStorage.getItem(_cacheKey(state.username));
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function syncAll() {
   if (!state.authenticated) return;
   const btn = $('#btn-refresh');
@@ -978,8 +1008,26 @@ async function syncAll() {
   btn.textContent = 'Syncing...';
   try {
     const data = await api('/api/state');
-    state.shortlist = data.shortlist || [];
-    state.tracker = data.tracker || [];
+    let shortlist = data.shortlist || [];
+    let tracker = data.tracker || [];
+    if (!shortlist.length) {
+      const cached = _loadLocalUiCache();
+      if (cached && Array.isArray(cached.shortlist) && cached.shortlist.length) {
+        try {
+          const hyd = await api('/api/jobs/hydrate', {
+            method: 'POST',
+            body: JSON.stringify({ shortlist: cached.shortlist, tracker: cached.tracker || [] }),
+          });
+          shortlist = hyd.shortlist || cached.shortlist;
+          if (!tracker.length && Array.isArray(hyd.tracker)) tracker = hyd.tracker;
+        } catch {
+          shortlist = cached.shortlist;
+        }
+      }
+    }
+    state.shortlist = shortlist;
+    state.tracker = tracker;
+    if (state.shortlist.length || state.tracker.length) _saveLocalUiCache();
     state.attention = data.attention || [];
     state.runs = data.runs || [];
     state.local_runs = data.local_runs || [];
@@ -1069,6 +1117,13 @@ async function triggerRun(task) {
   }
   const finishRun = (st) => {
     resetBtn();
+    if (Array.isArray(st?.shortlist)) {
+      state.shortlist = st.shortlist;
+      if (Array.isArray(st.tracker)) state.tracker = st.tracker;
+      _saveLocalUiCache();
+      updateCounts();
+      renderJobList();
+    }
     if (st?.output) {
       const logEl = $('#last-run-log');
       if (logEl) { logEl.textContent = st.output; logEl.classList.remove('hidden'); }

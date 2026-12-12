@@ -1480,9 +1480,29 @@ class ApplyBotUIHandler(BaseHTTPRequestHandler):
                     ws = _ws()
                     if os.environ.get("VERCEL"):
                         res = run_task_sync(task, account_keys=acc.get("keys") or {}, workspace=ws)
+                        res["shortlist"] = [_enrich_ui_card(c) for c in ustore.load_list(_shortlist_path())]
+                        res["tracker"] = ustore.load_list(_tracker_path())
+                        res["attention"] = ustore.load_list(_attention_path())
                         self._send_json(200, res)
                     else:
                         self._send_json(202, start_background_task(task, account_keys=acc.get("keys") or {}, workspace=ws))
+                elif path == "/api/jobs/hydrate":
+                    incoming = body.get("shortlist") if isinstance(body.get("shortlist"), list) else []
+                    spath = _shortlist_path()
+                    existing = ustore.load_list(spath)
+                    merged, added = ustore.merge_cards(existing, [c for c in incoming if isinstance(c, dict)])
+                    if added:
+                        ustore.save_list(spath, merged)
+                    in_trk = body.get("tracker") if isinstance(body.get("tracker"), list) else []
+                    tpath = _tracker_path()
+                    ex_trk = ustore.load_list(tpath)
+                    if in_trk and not ex_trk:
+                        ustore.save_list(tpath, [t for t in in_trk if isinstance(t, dict)])
+                    self._send_json(200, {
+                        "restored": added,
+                        "shortlist": [_enrich_ui_card(c) for c in ustore.load_list(spath)],
+                        "tracker": ustore.load_list(tpath),
+                    })
                 else:
                     self._send_json(404, {"error": "Not found"})
             finally:

@@ -48,7 +48,7 @@ def _session_secret() -> bytes:
     if env_sec:
         return hashlib.sha256(env_sec.encode("utf-8")).digest()
     if os.environ.get("VERCEL"):
-        seed = os.environ.get("VERCEL_PROJECT_ID") or os.environ.get("VERCEL_URL") or "applybot-vercel-default"
+        seed = os.environ.get("VERCEL_PROJECT_ID") or "applybot-vercel-default"
         return hashlib.sha256(f"applybot:{seed}".encode("utf-8")).digest()
     d = _accounts_dir()
     d.mkdir(parents=True, exist_ok=True)
